@@ -6,6 +6,7 @@
 #include <esp_random.h>
 #include <esp_system.h>
 #include <esp_task_wdt.h>
+#include <ping/ping_sock.h>
 
 constexpr uint8_t ServoPin = 4;
 constexpr uint8_t PwmBits = 14;
@@ -19,6 +20,19 @@ constexpr uint32_t SetupPrintIntervalMs = 5000;
 constexpr uint32_t OfflineRestartMs = 120000;
 // Restart if loop() stops running this long (longest normal wait is the 5 s HTTP read).
 constexpr uint32_t LoopWatchdogMs = 30000;
+// 2026-11-29: Wi-Fi stayed "connected" but lost 10% of pings and could not send the
+// control page. Ping the router every minute; rejoin when the link is bad, restart if
+// rejoining does not help.
+constexpr uint32_t LinkCheckIntervalMs = 60000;
+constexpr uint32_t LinkProbeCount = 5;
+constexpr uint32_t LinkBadLossPercent = 40;  // 2 of 5 pings lost
+constexpr uint8_t LinkBadRoundsToRejoin = 3;  // about 3 minutes of bad link
+constexpr uint8_t LinkRejoinsBeforeRestart = 2;
+// Preventive restart once a day (clears heap fragmentation and radio state), only
+// when nobody has used the switch for a while. Also restart early if memory runs low.
+constexpr uint32_t DailyRestartMs = 24UL * 60 * 60 * 1000;
+constexpr uint32_t IdleBeforeRestartMs = 120000;
+constexpr uint32_t MinHeapBlock = 12000;
 constexpr char StorageNamespace[] = "wall-switch";
 constexpr char SetupKeyEntry[] = "setup-key";
 constexpr char WifiEntry[] = "wifi-v1";
@@ -49,6 +63,22 @@ bool storageReady;
 const char *setupMessage = "";
 uint32_t offlineSince;
 uint32_t rejoinCount;
+uint32_t lastRequestMs;
+// Survives ESP.restart() (not power loss) so /health can say why it restarted.
+constexpr uint32_t RestartNoteMagic = 0x57534831;
+RTC_NOINIT_ATTR uint32_t restartNoteMagic;
+RTC_NOINIT_ATTR char restartNote[16];
+char lastRestartNote[16] = "none";
+esp_ping_handle_t pingSession;
+volatile uint32_t pingReplies;
+volatile uint32_t pingTimeouts;
+volatile bool pingFinished;
+bool pingRunning;
+bool gatewayAnswered;
+uint32_t lastLinkCheck;
+uint8_t badLinkRounds;
+uint8_t linkRejoins;
+int lastLossPercent = -1;
 
 void sendPage(int status, const String &content, bool refresh = false);
 void showSetup(int status = 200);
@@ -196,6 +226,23 @@ void updateNetwork() {
   }
 }
 
+void restartWith(const char *note) {
+  strncpy(restartNote, note, sizeof(restartNote) - 1);
+  restartNote[sizeof(restartNote) - 1] = '\0';
+  restartNoteMagic = RestartNoteMagic;
+  Serial.printf("RESTART=%s\n", note);
+  delay(100);
+  ESP.restart();
+}
+
+void loadRestartNote() {
+  if (restartNoteMagic == RestartNoteMagic) {
+    restartNote[sizeof(restartNote) - 1] = '\0';
+    strncpy(lastRestartNote, restartNote, sizeof(lastRestartNote) - 1);
+  }
+  restartNoteMagic = 0;
+}
+
 void watchConnection() {
   // Only with saved Wi-Fi: never restart while someone is using the setup hotspot.
   const bool offline = !apActive && networkState != NetworkState::Setup && !stationReady();
@@ -204,9 +251,107 @@ void watchConnection() {
   } else if (!offlineSince) {
     offlineSince = millis() | 1;
   } else if (millis() - offlineSince >= OfflineRestartMs) {
-    Serial.println("RESTART=WIFI_OFFLINE");
-    delay(100);
-    ESP.restart();
+    restartWith("wifi-offline");
+  }
+}
+
+void onPingSuccess(esp_ping_handle_t, void *) { pingReplies = pingReplies + 1; }
+void onPingTimeout(esp_ping_handle_t, void *) { pingTimeouts = pingTimeouts + 1; }
+void onPingEnd(esp_ping_handle_t, void *) { pingFinished = true; }
+
+void startLinkProbe() {
+  const IPAddress gateway = WiFi.gatewayIP();
+  if (gateway == noIp) {
+    return;
+  }
+  esp_ping_config_t config = ESP_PING_DEFAULT_CONFIG();
+  IP_ADDR4(&config.target_addr, gateway[0], gateway[1], gateway[2], gateway[3]);
+  config.count = LinkProbeCount;
+  config.interval_ms = 200;
+  config.timeout_ms = 1000;
+  esp_ping_callbacks_t callbacks = {};
+  callbacks.on_ping_success = onPingSuccess;
+  callbacks.on_ping_timeout = onPingTimeout;
+  callbacks.on_ping_end = onPingEnd;
+  pingReplies = 0;
+  pingTimeouts = 0;
+  pingFinished = false;
+  if (esp_ping_new_session(&config, &callbacks, &pingSession) != ESP_OK) {
+    return;
+  }
+  if (esp_ping_start(pingSession) != ESP_OK) {
+    esp_ping_delete_session(pingSession);
+    return;
+  }
+  pingRunning = true;
+}
+
+void rejoinBadLink() {
+  if (mdnsActive) {
+    MDNS.end();
+    mdnsActive = false;
+  }
+  rejoinCount++;
+  Serial.println("REJOIN=LINK_DEGRADED");
+  WiFi.disconnect();
+  joinWifi();
+}
+
+void finishLinkProbe() {
+  esp_ping_stop(pingSession);
+  esp_ping_delete_session(pingSession);
+  pingRunning = false;
+  const uint32_t replies = pingReplies;
+  const uint32_t sent = replies + pingTimeouts;
+  if (!sent) {
+    return;
+  }
+  lastLossPercent = int((sent - replies) * 100 / sent);
+  if (replies) {
+    gatewayAnswered = true;
+  }
+  // A router that never answers ping says nothing about the link; don't act on it.
+  if (!gatewayAnswered || uint32_t(lastLossPercent) < LinkBadLossPercent) {
+    badLinkRounds = 0;
+    linkRejoins = 0;
+    return;
+  }
+  if (++badLinkRounds < LinkBadRoundsToRejoin) {
+    return;
+  }
+  badLinkRounds = 0;
+  if (linkRejoins >= LinkRejoinsBeforeRestart) {
+    restartWith("link-degraded");
+  }
+  linkRejoins++;
+  rejoinBadLink();
+}
+
+void checkLink() {
+  if (pingRunning) {
+    if (pingFinished) {
+      finishLinkProbe();
+    }
+    return;
+  }
+  if (networkState != NetworkState::Online || !stationReady() ||
+      millis() - lastLinkCheck < LinkCheckIntervalMs) {
+    return;
+  }
+  lastLinkCheck = millis();
+  startLinkProbe();
+}
+
+void checkMaintenance() {
+  if (networkState == NetworkState::Setup || apActive ||
+      millis() - lastRequestMs < IdleBeforeRestartMs) {
+    return;
+  }
+  if (ESP.getMaxAllocHeap() < MinHeapBlock) {
+    restartWith("low-memory");
+  }
+  if (millis() >= DailyRestartMs) {
+    restartWith("daily");
   }
 }
 
@@ -323,6 +468,7 @@ void handleJoin() {
 }
 
 bool allowControl() {
+  lastRequestMs = millis();
   if (apActive || networkState != NetworkState::Online ||
       !stationReady() || server.client().localIP() != WiFi.localIP()) {
     sendPage(403, F("<p>請等設定 Wi-Fi 關閉後，再從家中 Wi-Fi 開啟控制頁。</p>"));
@@ -364,6 +510,21 @@ void handleNonce() {
   }
   server.sendHeader("Cache-Control", "no-store");
   server.send(200, "text/plain", controlNonce);
+}
+
+// Small plain-text status: still answers when the link is too poor for the full page.
+void handleHealth() {
+  if (!allowControl()) {
+    return;
+  }
+  char text[200];
+  snprintf(text, sizeof(text),
+           "uptime=%lu\nreset=%s\nlast_restart=%s\nrejoins=%lu\nrssi=%d\nping_loss=%d\nheap_block=%lu\n",
+           static_cast<unsigned long>(millis() / 1000), resetReasonName(), lastRestartNote,
+           static_cast<unsigned long>(rejoinCount), static_cast<int>(WiFi.RSSI()), lastLossPercent,
+           static_cast<unsigned long>(ESP.getMaxAllocHeap()));
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(200, "text/plain", text);
 }
 
 uint32_t pulseDuty(uint16_t micros) {
@@ -463,7 +624,8 @@ void setup() {
   const esp_task_wdt_config_t watchdog = {LoopWatchdogMs, 0, true};
   esp_task_wdt_reconfigure(&watchdog);
   esp_task_wdt_add(nullptr);
-  Serial.printf("RESET_REASON=%s\n", resetReasonName());
+  loadRestartNote();
+  Serial.printf("RESET_REASON=%s LAST_RESTART=%s\n", resetReasonName(), lastRestartNote);
   WiFi.persistent(false);
   WiFi.mode(WIFI_STA);
   // Keep the radio awake so Hermes requests are answered right away.
@@ -490,6 +652,7 @@ void setup() {
   server.on("/join", HTTP_POST, handleJoin);
   server.on("/move", HTTP_POST, handleMove);
   server.on("/nonce", HTTP_GET, handleNonce);
+  server.on("/health", HTTP_GET, handleHealth);
   server.onNotFound([] { sendPage(404, F("<p>請手動開啟裝置網址。</p>")); });
   server.begin();
 }
@@ -500,6 +663,8 @@ void loop() {
     handleSerial();
     updateNetwork();
     watchConnection();
+    checkLink();
+    checkMaintenance();
     server.handleClient();
     if (apActive && millis() - lastSetupPrint >= SetupPrintIntervalMs) {
       printSetupInfo();

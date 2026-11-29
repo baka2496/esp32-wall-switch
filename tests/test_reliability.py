@@ -141,9 +141,48 @@ def test_firmware_restarts_when_wifi_stays_down():
     limit = int(re.search(r"OfflineRestartMs = (\d+);", source).group(1))
     assert 60_000 <= limit <= 180_000  # Telegram hint promises recovery within ~3 minutes.
     watch = _function_body(source, "void watchConnection()")
-    assert "ESP.restart()" in watch
+    assert 'restartWith("wifi-offline")' in watch
+    assert "ESP.restart()" in _function_body(source, "void restartWith(")
     assert "!apActive" in watch  # never reboot while the setup hotspot is in use
     assert "watchConnection();" in _function_body(source, "void loop()")
+
+
+# --- Degraded link (2026-11-29: "昨天連不上" — Wi-Fi stayed connected but lost
+# pings and could not send the control page; the old check only handled full drops)
+
+def test_firmware_rejoins_when_link_is_degraded():
+    source = FIRMWARE.read_text(encoding="utf-8")
+    assert "checkLink();" in _function_body(source, "void loop()")
+    assert int(re.search(r"LinkCheckIntervalMs = (\d+);", source).group(1)) <= 60_000
+    assert int(re.search(r"LinkBadLossPercent = (\d+);", source).group(1)) <= 40
+    finish = _function_body(source, "void finishLinkProbe()")
+    # A router that never answers ping must not cause endless rejoins/restarts.
+    assert "!gatewayAnswered" in finish
+    assert "rejoinBadLink();" in finish
+    assert finish.index("restartWith(\"link-degraded\")") < finish.index("rejoinBadLink();")
+    assert "esp_ping_delete_session(pingSession);" in finish  # no leaked ping sessions
+
+
+def test_firmware_maintenance_restart_only_when_idle():
+    source = FIRMWARE.read_text(encoding="utf-8")
+    assert "checkMaintenance();" in _function_body(source, "void loop()")
+    body = _function_body(source, "void checkMaintenance()")
+    idle_guard = body.index("lastRequestMs < IdleBeforeRestartMs")
+    assert idle_guard < body.index('restartWith("low-memory")')
+    assert idle_guard < body.index('restartWith("daily")')
+    assert "apActive" in body  # never during Wi-Fi setup
+    assert "lastRequestMs = millis();" in _function_body(source, "bool allowControl()")
+
+
+def test_firmware_health_endpoint_reports_restart_cause():
+    source = FIRMWARE.read_text(encoding="utf-8")
+    assert 'server.on("/health", HTTP_GET, handleHealth);' in _function_body(source, "void setup()")
+    body = _function_body(source, "void handleHealth()")
+    assert body.index("allowControl()") < body.index("server.send(")
+    for field in ("last_restart=", "rssi=", "ping_loss=", "heap_block="):
+        assert field in body
+    assert "RTC_NOINIT_ATTR" in source  # cause survives ESP.restart()
+    assert "loadRestartNote();" in _function_body(source, "void setup()")
 
 
 def test_firmware_loop_watchdog_is_fed():
