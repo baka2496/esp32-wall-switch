@@ -162,6 +162,10 @@ void startSetup(const char *message) {
 
 void joinWifi() {
   WiFi.begin(credentials.ssid, credentials.password);
+  // ESP32-C3 SuperMini: the onboard antenna misbehaves at full TX power (2026-12-02:
+  // pings answered but TCP connects took 9 s+ and router pings lost 100%). Must be set
+  // after WiFi.begin(), which resets it.
+  WiFi.setTxPower(WIFI_POWER_8_5dBm);
   networkState = NetworkState::Joining;
   stateSince = millis();
 }
@@ -517,12 +521,12 @@ void handleHealth() {
   if (!allowControl()) {
     return;
   }
-  char text[200];
+  char text[220];
   snprintf(text, sizeof(text),
-           "uptime=%lu\nreset=%s\nlast_restart=%s\nrejoins=%lu\nrssi=%d\nping_loss=%d\nheap_block=%lu\n",
+           "uptime=%lu\nreset=%s\nlast_restart=%s\nrejoins=%lu\nrssi=%d\nping_loss=%d\nheap_block=%lu\ntx_power=%d\n",
            static_cast<unsigned long>(millis() / 1000), resetReasonName(), lastRestartNote,
            static_cast<unsigned long>(rejoinCount), static_cast<int>(WiFi.RSSI()), lastLossPercent,
-           static_cast<unsigned long>(ESP.getMaxAllocHeap()));
+           static_cast<unsigned long>(ESP.getMaxAllocHeap()), static_cast<int>(WiFi.getTxPower()));
   server.sendHeader("Cache-Control", "no-store");
   server.send(200, "text/plain", text);
 }

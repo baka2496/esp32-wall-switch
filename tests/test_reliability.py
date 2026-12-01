@@ -163,6 +163,13 @@ def test_firmware_rejoins_when_link_is_degraded():
     assert "esp_ping_delete_session(pingSession);" in finish  # no leaked ping sessions
 
 
+def test_firmware_lowers_tx_power_for_supermini():
+    """2026-12-02 '又開始按了沒反應': SuperMini antenna needs reduced TX power."""
+    source = FIRMWARE.read_text(encoding="utf-8")
+    join = _function_body(source, "void joinWifi()")
+    assert join.index("WiFi.begin(") < join.index("WiFi.setTxPower(WIFI_POWER_8_5dBm);")
+
+
 def test_firmware_maintenance_restart_only_when_idle():
     source = FIRMWARE.read_text(encoding="utf-8")
     assert "checkMaintenance();" in _function_body(source, "void loop()")
