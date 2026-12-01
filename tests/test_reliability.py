@@ -163,6 +163,20 @@ def test_firmware_rejoins_when_link_is_degraded():
     assert "esp_ping_delete_session(pingSession);" in finish  # no leaked ping sessions
 
 
+def test_firmware_prefers_robust_11b_with_fallback():
+    """2026-12-02: at the wall every request timed out (weak SuperMini antenna)."""
+    source = FIRMWARE.read_text(encoding="utf-8")
+    join = _function_body(source, "void joinWifi()")
+    assert join.index("applyRadioMode();") < join.index("WiFi.begin(")
+    radio = _function_body(source, "void applyRadioMode()")
+    assert "!apActive" in radio  # first-time setup always uses normal b/g/n
+    assert re.search(r"robust \? WIFI_PROTOCOL_11B\s*:", radio)
+    # A router that refuses 11b-only clients must not leave the switch offline.
+    assert "robustRadio = false;" in _function_body(source, "void updateNetwork()")
+    health = _function_body(source, "void handleHealth()")
+    assert "radio=" in health and "chip_temp_c=" in health
+
+
 def test_firmware_maintenance_restart_only_when_idle():
     source = FIRMWARE.read_text(encoding="utf-8")
     assert "checkMaintenance();" in _function_body(source, "void loop()")

@@ -6,6 +6,7 @@
 #include <esp_random.h>
 #include <esp_system.h>
 #include <esp_task_wdt.h>
+#include <esp_wifi.h>
 #include <ping/ping_sock.h>
 
 constexpr uint8_t ServoPin = 4;
@@ -64,6 +65,9 @@ const char *setupMessage = "";
 uint32_t offlineSince;
 uint32_t rejoinCount;
 uint32_t lastRequestMs;
+constexpr uint8_t RobustJoinFailuresBeforeFallback = 2;
+bool robustRadio = true;
+uint8_t robustJoinFailures;
 // Survives ESP.restart() (not power loss) so /health can say why it restarted.
 constexpr uint32_t RestartNoteMagic = 0x57534831;
 RTC_NOINIT_ATTR uint32_t restartNoteMagic;
@@ -160,7 +164,18 @@ void startSetup(const char *message) {
   }
 }
 
+// 2026-12-02: mounted at the wall the SuperMini's weak antenna lost 20% of pings and
+// every HTTP request timed out. 802.11b's slow DSSS rates are much more tolerant of a
+// weak signal, and the switch only needs a few KB per press. Falls back to b/g/n if
+// the router will not accept an 11b-only client.
+void applyRadioMode() {
+  const bool robust = robustRadio && !apActive;
+  esp_wifi_set_protocol(WIFI_IF_STA, robust ? WIFI_PROTOCOL_11B
+                                            : WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N);
+}
+
 void joinWifi() {
+  applyRadioMode();
   WiFi.begin(credentials.ssid, credentials.password);
   networkState = NetworkState::Joining;
   stateSince = millis();
@@ -199,6 +214,10 @@ void updateNetwork() {
         if (apActive) {
           startSetup("連線逾時。請確認是 2.4 GHz Wi-Fi 並檢查密碼後重試。");
         } else {
+          if (robustRadio && ++robustJoinFailures >= RobustJoinFailuresBeforeFallback) {
+            robustRadio = false;
+            Serial.println("RADIO=BGN_FALLBACK");
+          }
           WiFi.disconnect();
           joinWifi();
         }
@@ -517,12 +536,13 @@ void handleHealth() {
   if (!allowControl()) {
     return;
   }
-  char text[200];
+  char text[220];
   snprintf(text, sizeof(text),
-           "uptime=%lu\nreset=%s\nlast_restart=%s\nrejoins=%lu\nrssi=%d\nping_loss=%d\nheap_block=%lu\n",
+           "uptime=%lu\nreset=%s\nlast_restart=%s\nrejoins=%lu\nrssi=%d\nping_loss=%d\nheap_block=%lu\nradio=%s\nchip_temp_c=%d\n",
            static_cast<unsigned long>(millis() / 1000), resetReasonName(), lastRestartNote,
            static_cast<unsigned long>(rejoinCount), static_cast<int>(WiFi.RSSI()), lastLossPercent,
-           static_cast<unsigned long>(ESP.getMaxAllocHeap()));
+           static_cast<unsigned long>(ESP.getMaxAllocHeap()), robustRadio ? "11b" : "bgn",
+           static_cast<int>(temperatureRead()));
   server.sendHeader("Cache-Control", "no-store");
   server.send(200, "text/plain", text);
 }
