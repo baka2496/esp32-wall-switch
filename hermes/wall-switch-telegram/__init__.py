@@ -65,8 +65,13 @@ _GET_RETRYABLE = (
     requests.Timeout,
     requests.exceptions.ChunkedEncodingError,
 )
-_GET_ATTEMPTS = 4
+# 2026-12-02: on a weak link the ESP32 took 8–9 s to accept a TCP connection, so a
+# 3 s connect timeout gave up while it would still have answered. ~30 s worst case.
+_GET_ATTEMPTS = 3
 _GET_RETRY_DELAY = 1.0
+_CONNECT_TIMEOUT = 10
+_READ_TIMEOUT = 10
+_PLAIN_NONCE = re.compile(rb"[0-9a-f]{32}")
 _CONTROL_LOCK = Lock()
 _DENIED = "請用已授權的 Telegram 帳號，在和機器人的私人聊天操作。"
 
@@ -111,16 +116,19 @@ def _switch_request(action, settings):
     if not password:
         raise ValueError("Missing device credential")
     url = f"http://{address}"
-    timeout = (3, 5)
+    timeout = (_CONNECT_TIMEOUT, _READ_TIMEOUT)
+    # On/off only needs the 32-character nonce. /nonce is tiny, so it still gets through
+    # when the full control page times out on a weak Wi-Fi link (2026-11-29).
+    path = "/" if action == "status" else "/nonce"
 
     with _CONTROL_LOCK, requests.Session() as session:
         session.trust_env = False
         session.auth = HTTPDigestAuth("light", password.group(1))
         # Only the read-only GET is retried. ESP32 Wi-Fi can drop for a few seconds
-        # while it rejoins the router, so keep trying for about 15 seconds.
+        # while it rejoins the router, so keep trying for about 30 seconds.
         for attempt in range(_GET_ATTEMPTS):
             try:
-                page = session.get(f"{url}/", timeout=timeout, allow_redirects=False)
+                page = session.get(f"{url}{path}", timeout=timeout, allow_redirects=False)
                 break
             except requests.RequestException as error:
                 if attempt == _GET_ATTEMPTS - 1 or not isinstance(error, _GET_RETRYABLE):
@@ -128,15 +136,19 @@ def _switch_request(action, settings):
                 time.sleep(_GET_RETRY_DELAY)
         if page.status_code == 401:
             return "ESP32 拒絕登入。請確認電燈控制頁的設定密碼。"
-        nonce = _NONCE.search(page.content)
-        controls = (b"action='/move'", b"name='side' value='on'", b"name='side' value='off'")
-        if page.status_code != 200 or not nonce or not all(marker in page.content for marker in controls):
-            return f"ESP32 未提供電燈控制頁（HTTP {page.status_code}）。"
         if action == "status":
+            controls = (b"action='/move'", b"name='side' value='on'", b"name='side' value='off'")
+            if page.status_code != 200 or not _NONCE.search(page.content) or not all(
+                marker in page.content for marker in controls
+            ):
+                return f"ESP32 未提供電燈控制頁（HTTP {page.status_code}）。"
             return "ESP32 控制頁可以連線。" + _health_text(page.content) + "裝置沒有燈況感測器。"
+        nonce = _PLAIN_NONCE.fullmatch(page.content.strip())
+        if page.status_code != 200 or not nonce:
+            return f"ESP32 未提供操作憑證（HTTP {page.status_code}）。"
 
         request = session.prepare_request(requests.Request(
-            "POST", f"{url}/move", data={"side": action, "nonce": nonce.group(1).decode("ascii")}
+            "POST", f"{url}/move", data={"side": action, "nonce": nonce.group(0).decode("ascii")}
         ))
         if not request.headers.get("Authorization", "").startswith("Digest "):
             return "ESP32 控制頁未完成 Digest 驗證。"
@@ -172,7 +184,7 @@ def _unreachable_reply(address):
     if not _router_reachable(address):
         return ("連不到 ESP32，而且這台電腦連家裡路由器也連不到，問題在電腦這邊，不是 ESP32。"
                 "最常見是 VPN（例如 Proton VPN）擋住區域網路，請先把 VPN 斷線再試。")
-    return ("目前連不到 ESP32 控制頁（重試約 15 秒仍失敗），但電腦連得到路由器。"
+    return ("目前連不到 ESP32 控制頁（重試約 30 秒仍失敗），但電腦連得到路由器。"
             "ESP32 斷線超過 2 分鐘會自己重開，請約 3 分鐘後再試；仍不行請確認 ESP32 有電。")
 
 

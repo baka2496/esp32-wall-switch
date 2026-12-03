@@ -99,12 +99,15 @@ def _fake_session(monkeypatch, get_results, post_results):
     return calls
 
 
+NONCE = FakeResponse(200, b"a" * 32)
+
+
 def test_status_survives_short_wifi_drop(plugin, monkeypatch):
     mod, settings = plugin
     drop = requests.ConnectTimeout("asleep")
-    calls = _fake_session(monkeypatch, [drop, drop, drop, FakeResponse(200, PAGE)], [])
+    calls = _fake_session(monkeypatch, [drop, drop, FakeResponse(200, PAGE)], [])
     assert mod["_switch_request"]("status", settings).startswith("ESP32 控制頁可以連線")
-    assert calls["get"] == 4
+    assert calls["get"] == 3
 
 
 def test_status_gives_up_after_retries(plugin, monkeypatch):
@@ -113,16 +116,48 @@ def test_status_gives_up_after_retries(plugin, monkeypatch):
     calls = _fake_session(monkeypatch, [drop] * 10, [])
     assert "連不到 ESP32" in mod["_switch_request"]("status", settings)
     assert calls["get"] == mod["_GET_ATTEMPTS"]
-    # Worst case must stay short enough for a Telegram reply (~15 s).
-    connect_timeout = 3
-    worst = mod["_GET_ATTEMPTS"] * connect_timeout + (mod["_GET_ATTEMPTS"] - 1) * mod["_GET_RETRY_DELAY"]
-    assert worst <= 16
+    # 2026-12-02: weak link needed 8–9 s to connect, so allow >= 9 s per try,
+    # but keep the worst case short enough for a Telegram reply (~35 s).
+    assert mod["_CONNECT_TIMEOUT"] >= 9
+    worst = mod["_GET_ATTEMPTS"] * mod["_CONNECT_TIMEOUT"] + (mod["_GET_ATTEMPTS"] - 1) * mod["_GET_RETRY_DELAY"]
+    assert worst <= 35
+
+
+def test_motion_uses_small_nonce_endpoint(plugin, monkeypatch):
+    """2026-11-29: the full page timed out on a weak link while /nonce still answered."""
+    mod, settings = plugin
+    urls = []
+
+    class Session(requests.Session):
+        def get(self, url, **kw):
+            urls.append(url)
+            return NONCE
+
+        def prepare_request(self, request):
+            prepared = super().prepare_request(request)
+            prepared.headers["Authorization"] = "Digest test"
+            return prepared
+
+        def send(self, request, **kw):
+            assert b"nonce=" + b"a" * 32 in request.body.encode() if isinstance(request.body, str) else request.body
+            return FakeResponse(303, headers={"Location": "/?moved=1"})
+
+    monkeypatch.setattr(requests, "Session", Session)
+    assert "已完成開燈" in mod["_switch_request"]("on", settings)
+    assert urls == ["http://192.168.1.114/nonce"]
+
+
+def test_motion_rejects_bad_nonce_reply(plugin, monkeypatch):
+    mod, settings = plugin
+    calls = _fake_session(monkeypatch, [FakeResponse(200, b"<html>oops</html>")], [])
+    assert "操作憑證" in mod["_switch_request"]("off", settings)
+    assert calls["post"] == 0
 
 
 def test_motion_post_is_never_retried(plugin, monkeypatch):
     """Retrying the POST could move the servo twice and flip the light back."""
     mod, settings = plugin
-    calls = _fake_session(monkeypatch, [FakeResponse(200, PAGE)],
+    calls = _fake_session(monkeypatch, [NONCE],
                           [requests.ConnectTimeout("lost reply"), FakeResponse(303, headers={"Location": "/?moved=1"})])
     reply = mod["_switch_request"]("on", settings)
     assert "未收到確認" in reply
