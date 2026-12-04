@@ -467,6 +467,18 @@ void handleJoin() {
   joinWifi();
 }
 
+bool sameSecret(const String &candidate, const char *expected) {
+  const size_t expectedLen = strlen(expected);
+  if (candidate.length() != expectedLen) {
+    return false;
+  }
+  uint8_t diff = 0;
+  for (size_t i = 0; i < expectedLen; ++i) {
+    diff |= static_cast<uint8_t>(candidate[i]) ^ static_cast<uint8_t>(expected[i]);
+  }
+  return diff == 0;
+}
+
 bool allowControl() {
   lastRequestMs = millis();
   if (apActive || networkState != NetworkState::Online ||
@@ -482,6 +494,28 @@ bool allowControl() {
   if (!server.authenticate("light", setupKey)) {
     server.sendHeader("Cache-Control", "no-store");
     server.requestAuthentication(DIGEST_AUTH, "WallSwitch");
+    return false;
+  }
+  return true;
+}
+
+bool allowApiControl() {
+  lastRequestMs = millis();
+  if (apActive || networkState != NetworkState::Online ||
+      !stationReady() || server.client().localIP() != WiFi.localIP()) {
+    server.sendHeader("Cache-Control", "no-store");
+    server.send(403, "text/plain", "forbidden");
+    return false;
+  }
+  const uint32_t mask = WiFi.subnetMask();
+  if (!mask || (uint32_t(server.client().remoteIP()) & mask) != (uint32_t(WiFi.localIP()) & mask)) {
+    server.sendHeader("Cache-Control", "no-store");
+    server.send(403, "text/plain", "forbidden");
+    return false;
+  }
+  if (!sameSecret(server.header("X-Switch-Key"), setupKey)) {
+    server.sendHeader("Cache-Control", "no-store");
+    server.send(401, "text/plain", "unauthorized");
     return false;
   }
   return true;
@@ -531,28 +565,23 @@ uint32_t pulseDuty(uint16_t micros) {
   return (uint32_t(micros) * (1UL << PwmBits) + 10000) / 20000;
 }
 
-void handleMove() {
-  if (!allowControl()) {
-    return;
-  }
-  if (server.arg("nonce") != controlNonce) {
-    sendPage(403, F("<p>操作憑證已失效。請重新開啟控制頁。</p>"));
-    return;
-  }
-  const String side = server.arg("side");
-  uint16_t pulse = CenterPulseUs;
+bool parseSide(const String &side, uint16_t &pulse) {
   if (side == "on") {
     pulse = OnPulseUs;
-  } else if (side == "off") {
+    return true;
+  }
+  if (side == "off") {
     pulse = OffPulseUs;
-  } else if (side != "center") {
-    sendPage(400, F("<p>無效的操作。</p>"));
-    return;
+    return true;
   }
-  if (!servoReady) {
-    sendPage(503, F("<p>舵機控制無法啟動。</p>"));
-    return;
+  if (side == "center") {
+    pulse = CenterPulseUs;
+    return true;
   }
+  return false;
+}
+
+bool moveServo(uint16_t pulse) {
   const bool centeredOnly = pulse == CenterPulseUs;
   const bool sentPress = centeredOnly || ledcWrite(ServoPin, pulseDuty(pulse));
   if (!centeredOnly && sentPress) {
@@ -567,13 +596,60 @@ void handleMove() {
     digitalWrite(ServoPin, LOW);
     servoReady = false;
   }
-  if (!sentPress || !sentCenter || !released) {
+  return sentPress && sentCenter && released;
+}
+
+void handleMove() {
+  if (!allowControl()) {
+    return;
+  }
+  if (server.arg("nonce") != controlNonce) {
+    sendPage(403, F("<p>操作憑證已失效。請重新開啟控制頁。</p>"));
+    return;
+  }
+  uint16_t pulse = CenterPulseUs;
+  if (!parseSide(server.arg("side"), pulse)) {
+    sendPage(400, F("<p>無效的操作。</p>"));
+    return;
+  }
+  if (!servoReady) {
+    sendPage(503, F("<p>舵機控制無法啟動。</p>"));
+    return;
+  }
+  if (!moveServo(pulse)) {
     sendPage(503, F("<p>舵機訊號輸出失敗。請檢查舵臂位置。</p>"));
     return;
   }
   server.sendHeader("Cache-Control", "no-store");
   server.sendHeader("Location", "/?moved=1");
   server.send(303);
+}
+
+// Fast single-request endpoint for iPhone Shortcuts (2026-12-05): avoids the
+// /nonce GET, Digest 401 challenge, 303 redirect, and HTML-to-rich-text parsing.
+// Requiring a custom header (X-Switch-Key) blocks cross-origin browser form CSRF.
+void handleApiMove() {
+  if (!allowApiControl()) {
+    return;
+  }
+  uint16_t pulse = CenterPulseUs;
+  if (!parseSide(server.arg("side"), pulse)) {
+    server.sendHeader("Cache-Control", "no-store");
+    server.send(400, "text/plain", "invalid side");
+    return;
+  }
+  if (!servoReady) {
+    server.sendHeader("Cache-Control", "no-store");
+    server.send(503, "text/plain", "servo unavailable");
+    return;
+  }
+  if (!moveServo(pulse)) {
+    server.sendHeader("Cache-Control", "no-store");
+    server.send(503, "text/plain", "servo error");
+    return;
+  }
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(200, "text/plain", "ok");
 }
 
 void handleHome() {
@@ -648,9 +724,12 @@ void setup() {
   } else {
     startSetup("");
   }
+  const char *headerKeys[] = {"X-Switch-Key"};
+  server.collectHeaders(headerKeys, 1);
   server.on("/", HTTP_GET, handleHome);
   server.on("/join", HTTP_POST, handleJoin);
   server.on("/move", HTTP_POST, handleMove);
+  server.on("/api/move", HTTP_POST, handleApiMove);
   server.on("/nonce", HTTP_GET, handleNonce);
   server.on("/health", HTTP_GET, handleHealth);
   server.onNotFound([] { sendPage(404, F("<p>請手動開啟裝置網址。</p>")); });

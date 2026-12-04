@@ -237,6 +237,26 @@ def test_firmware_serves_plain_nonce_for_shortcuts():
     assert '"text/plain", controlNonce' in body
 
 
+def test_firmware_fast_shortcut_api_endpoint():
+    """2026-12-05: single-request POST /api/move for iPhone Shortcuts avoids /nonce,
+    Digest 401 retry, 303 redirect, and HTML-to-rich-text parsing."""
+    source = FIRMWARE.read_text(encoding="utf-8")
+    setup = _function_body(source, "void setup()")
+    assert 'server.on("/api/move", HTTP_POST, handleApiMove);' in setup
+    assert '"X-Switch-Key"' in setup
+    assert setup.index("server.collectHeaders(") < setup.index("server.begin();")
+
+    auth = _function_body(source, "bool allowApiControl()")
+    assert "lastRequestMs = millis();" in auth
+    assert "WiFi.subnetMask()" in auth
+    assert 'sameSecret(server.header("X-Switch-Key"), setupKey)' in auth
+
+    handler = _function_body(source, "void handleApiMove()")
+    assert handler.index("allowApiControl()") < handler.index("moveServo(")
+    assert 'server.send(200, "text/plain", "ok")' in handler
+    assert "303" not in handler
+
+
 def test_firmware_health_markup_matches_plugin(plugin):
     """The firmware's health line must stay parseable by the plugin."""
     mod, _ = plugin
