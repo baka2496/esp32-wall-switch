@@ -33,8 +33,9 @@ _PRIVATE_NETWORKS = tuple(
     ipaddress.IPv4Network(net)
     for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
 )
-_CONNECT_TIMEOUT = 1.5
-_CONNECT_RETRIES = 3
+# 2026-12-05: 1.5 s aborted valid 2.5 s handshakes on this 2.4 GHz link.
+# Use 4 s first (covers a single TCP SYN retransmit), then 6 s if still timed out.
+_CONNECT_TIMEOUTS = (4.0, 6.0)
 _READ_TIMEOUT = 10
 _MAX_LOG_LINES = 500
 
@@ -73,7 +74,7 @@ class WallSwitchClient:
         return session
 
     def _fetch_nonce(self, session: requests.Session) -> str | None:
-        timeout = (_CONNECT_TIMEOUT, _READ_TIMEOUT)
+        timeout = (_CONNECT_TIMEOUTS[-1], _READ_TIMEOUT)
         resp = session.get(
             f"{self.base_url}/nonce",
             auth=self._basic,
@@ -107,15 +108,15 @@ class WallSwitchClient:
         self, session: requests.Session, side: str, nonce: str
     ) -> requests.Response:
         # Retry only on ConnectTimeout: the TCP handshake never completed, so the
-        # servo could not have moved yet, and a fresh SYN avoids a 5-7 s Wi-Fi stall.
+        # servo could not have moved yet.
         last_err: Exception | None = None
-        for _ in range(_CONNECT_RETRIES):
+        for connect_timeout in _CONNECT_TIMEOUTS:
             try:
                 return session.post(
                     f"{self.base_url}/move",
                     data={"side": side, "nonce": nonce},
                     auth=self._basic,
-                    timeout=(_CONNECT_TIMEOUT, _READ_TIMEOUT),
+                    timeout=(connect_timeout, _READ_TIMEOUT),
                     allow_redirects=False,
                 )
             except requests.ConnectTimeout as err:
@@ -169,7 +170,7 @@ class WallSwitchClient:
                     f"{self.base_url}{path}",
                     headers=fwd_headers,
                     data=body,
-                    timeout=(_CONNECT_TIMEOUT, _READ_TIMEOUT),
+                    timeout=(_CONNECT_TIMEOUTS[-1], _READ_TIMEOUT),
                     allow_redirects=False,
                 )
             except requests.RequestException:
