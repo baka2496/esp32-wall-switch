@@ -43,6 +43,15 @@ ESP32 由 `5V` 排針供電時，板子的 USB‑C 留空。要用電腦 USB 上
 
 「狀態」查的是控制頁能否連線。ESP32 可以回報舵機指令已完成，燈泡實際亮熄要以現場看到的為準。使用 Telegram 時，執行 Hermes Gateway 的電腦與 ESP32 都要保持上線。
 
+## iPhone 捷徑（單次請求快速版）
+
+舊版捷徑需要先 `GET /nonce` 再 `POST /move`（共 4～6 次來回加上 `303` 轉址與 HTML 解析），容易多等 2～5 秒。更新韌體後可直接用單一動作「取得 URL 內容」呼叫 `/api/move`：
+
+- **URL**：`http://<ESP32 的區網 IP>/api/move?side=on`（關燈改 `side=off`；請填 IP，不要用 `.local`）
+- **方法**：`POST`
+- **標頭**：`X-Switch-Key` 填入本機保存的 `SETUP_KEY`
+- 回傳純文字 `ok`（HTTP 200），不再重導向或回傳 HTML。
+
 ## 連線穩定性與自動檢查
 
 - 韌體用 `WiFi.setSleep(false)` 關掉 Wi‑Fi 省電，避免 ESP32 偶爾來不及回應。改韌體時不要拿掉。
