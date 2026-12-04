@@ -132,3 +132,61 @@ def test_move_handles_network_error(relay_mod, monkeypatch):
 
     monkeypatch.setattr(client, "_new_session", lambda: FailingSession())
     assert client.move("on") == (502, "esp32 unreachable")
+
+
+def test_post_move_retries_only_on_connect_timeout(relay_mod, monkeypatch):
+    client = relay_mod["WallSwitchClient"]("192.168.1.114", "f6" * 12)
+    client._nonce = "9" * 32
+    post_calls = []
+    outcomes = [
+        requests.ConnectTimeout("dropped syn"),
+        FakeResp(303, headers={"Location": "/?moved=1"}),
+    ]
+
+    class Session:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def post(self, url, data=None, **kw):
+            post_calls.append(data["side"])
+            item = outcomes.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+    monkeypatch.setattr(client, "_new_session", lambda: Session())
+    assert client.move("on") == (200, "ok")
+    assert post_calls == ["on", "on"]
+
+
+def test_api_only_mode_blocks_non_api_routes(relay_mod, monkeypatch):
+    client = relay_mod["WallSwitchClient"]("192.168.1.114", "1a" * 12)
+    monkeypatch.setattr(client, "move", lambda side: (200, "ok"))
+
+    server = relay_mod["ThreadingHTTPServer"](
+        ("127.0.0.1", 0), relay_mod["make_handler"](client, api_only=True)
+    )
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        # GET /health must be 404 on api_only (Funnel) listener
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/health")
+        assert exc.value.code == 404
+
+        # POST /api/move with valid key must succeed
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/move?side=on",
+            method="POST",
+            headers={"X-Switch-Key": "1a" * 12},
+        )
+        with urllib.request.urlopen(req) as resp:
+            assert resp.status == 200
+            assert resp.read() == b"ok"
+    finally:
+        server.shutdown()
+        server.server_close()

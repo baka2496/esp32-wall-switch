@@ -18,6 +18,8 @@ import ipaddress
 import os
 from pathlib import Path
 import re
+from datetime import datetime
+import time
 import threading
 from urllib.parse import parse_qs, urlsplit
 
@@ -31,8 +33,10 @@ _PRIVATE_NETWORKS = tuple(
     ipaddress.IPv4Network(net)
     for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
 )
-_CONNECT_TIMEOUT = 5
+_CONNECT_TIMEOUT = 1.5
+_CONNECT_RETRIES = 3
 _READ_TIMEOUT = 10
+_MAX_LOG_LINES = 500
 
 
 def load_setup_key(credential_file: Path) -> str:
@@ -102,13 +106,22 @@ class WallSwitchClient:
     def _post_move(
         self, session: requests.Session, side: str, nonce: str
     ) -> requests.Response:
-        return session.post(
-            f"{self.base_url}/move",
-            data={"side": side, "nonce": nonce},
-            auth=self._basic,
-            timeout=(_CONNECT_TIMEOUT, _READ_TIMEOUT),
-            allow_redirects=False,
-        )
+        # Retry only on ConnectTimeout: the TCP handshake never completed, so the
+        # servo could not have moved yet, and a fresh SYN avoids a 5-7 s Wi-Fi stall.
+        last_err: Exception | None = None
+        for _ in range(_CONNECT_RETRIES):
+            try:
+                return session.post(
+                    f"{self.base_url}/move",
+                    data={"side": side, "nonce": nonce},
+                    auth=self._basic,
+                    timeout=(_CONNECT_TIMEOUT, _READ_TIMEOUT),
+                    allow_redirects=False,
+                )
+            except requests.ConnectTimeout as err:
+                last_err = err
+        assert last_err is not None
+        raise last_err
 
     def move(self, side: str) -> tuple[int, str]:
         if side not in _VALID_SIDES:
@@ -179,12 +192,36 @@ def _extract_side(path: str, body: bytes) -> str:
     return ""
 
 
-def make_handler(client: WallSwitchClient):
+def _append_log(log_file: Path | None, line: str) -> None:
+    if not log_file:
+        return
+    try:
+        with log_file.open("a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+        lines = log_file.read_text(encoding="utf-8").splitlines()
+        if len(lines) > _MAX_LOG_LINES + 100:
+            log_file.write_text("\n".join(lines[-_MAX_LOG_LINES:]) + "\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def make_handler(
+    client: WallSwitchClient,
+    log_file: Path | None = None,
+    *,
+    api_only: bool = False,
+):
     class RelayHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
         def log_message(self, format: str, *args) -> None:  # noqa: A002
             return
+
+        def _record(self, method: str, path: str, status: int, started: float) -> None:
+            ms = int((time.perf_counter() - started) * 1000)
+            ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            tag = "funnel" if api_only else "tailnet"
+            _append_log(log_file, f"{ts} [{tag}] {method} {path} -> {status} ({ms}ms)")
 
         def _send_plain(self, status: int, text: str) -> None:
             payload = text.encode("utf-8")
@@ -197,6 +234,7 @@ def make_handler(client: WallSwitchClient):
             self.wfile.write(payload)
 
         def _forward(self, method: str, body: bytes | None = None) -> None:
+            started = time.perf_counter()
             in_headers = {k: v for k, v in self.headers.items()}
             status, headers, content = client.proxy(method, self.path, in_headers, body)
             self.send_response(status)
@@ -207,21 +245,34 @@ def make_handler(client: WallSwitchClient):
             self.end_headers()
             if content:
                 self.wfile.write(content)
+            self._record(method, self.path, status, started)
 
         def do_GET(self) -> None:  # noqa: N802
+            if api_only:
+                started = time.perf_counter()
+                self._send_plain(404, "not found")
+                self._record("GET", self.path, 404, started)
+                return
             self._forward("GET")
 
         def do_POST(self) -> None:  # noqa: N802
+            started = time.perf_counter()
             length = int(self.headers.get("Content-Length", "0") or "0")
             body = self.rfile.read(length) if length > 0 else b""
-            route = urlsplit(self.path).path
-            if route == "/api/move":
+            route = urlsplit(self.path).path.rstrip("/") or "/"
+            if route in ("/api/move", "/wall-switch/api/move"):
                 if not client.verify_key(self.headers.get("X-Switch-Key")):
                     self._send_plain(401, "unauthorized")
+                    self._record("POST", self.path, 401, started)
                     return
                 side = _extract_side(self.path, body)
                 status, text = client.move(side)
                 self._send_plain(status, text)
+                self._record("POST", self.path, status, started)
+                return
+            if api_only:
+                self._send_plain(404, "not found")
+                self._record("POST", self.path, 404, started)
                 return
             self._forward("POST", body)
 
@@ -232,10 +283,15 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Fast local relay for ESP32 wall switch")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--public-port", type=int, default=8766)
     parser.add_argument("--target", default="192.168.1.114")
     parser.add_argument(
         "--credential-file",
         default=os.environ.get("WALL_SWITCH_CREDENTIAL_FILE", ""),
+    )
+    parser.add_argument(
+        "--log-file",
+        default=str(Path(__file__).with_name("relay.log")),
     )
     args = parser.parse_args()
     if not args.credential_file:
@@ -243,14 +299,25 @@ def main() -> None:
 
     setup_key = load_setup_key(Path(args.credential_file))
     client = WallSwitchClient(args.target, setup_key)
+    log_file = Path(args.log_file) if args.log_file else None
     threading.Thread(target=client.prewarm_nonce, daemon=True).start()
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(client))
+    server = ThreadingHTTPServer((args.host, args.port), make_handler(client, log_file))
+    public_server = None
+    if args.public_port > 0:
+        public_server = ThreadingHTTPServer(
+            (args.host, args.public_port),
+            make_handler(client, log_file, api_only=True),
+        )
+        threading.Thread(target=public_server.serve_forever, daemon=True).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
         server.server_close()
+        if public_server:
+            public_server.shutdown()
+            public_server.server_close()
 
 
 if __name__ == "__main__":
