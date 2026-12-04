@@ -8,3 +8,4 @@ __pycache__/
 *.bin
 *.elf
 build/
+*.log
