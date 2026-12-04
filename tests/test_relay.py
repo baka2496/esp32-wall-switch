@@ -160,6 +160,8 @@ def test_post_move_retries_only_on_connect_timeout(relay_mod, monkeypatch):
     monkeypatch.setattr(client, "_new_session", lambda: Session())
     assert client.move("on") == (200, "ok")
     assert post_calls == ["on", "on"]
+    # Regression guard (2026-12-05): 1.5 s aborted 2.5 s handshakes on this 2.4 GHz link.
+    assert max(relay_mod["_CONNECT_TIMEOUTS"]) >= 4.0
 
 
 def test_api_only_mode_blocks_non_api_routes(relay_mod, monkeypatch):
