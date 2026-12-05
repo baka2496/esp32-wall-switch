@@ -44,10 +44,11 @@ def test_firmware_keeps_wifi_awake():
 
 def test_firmware_servo_travel_matches_flashed_build():
     """2026-11-13: light-on at 1233 µs did not reach the switch, raised to 1180 µs.
+    2026-12-06: user asked light-off to turn 5° further, 1767 -> 1822 µs (~11 µs per degree).
     Change only after re-testing on the wall."""
     source = FIRMWARE.read_text(encoding="utf-8")
     assert "OnPulseUs = 1180;" in source
-    assert "OffPulseUs = 1767;" in source
+    assert "OffPulseUs = 1822;" in source
 
 
 # --- Plugin -------------------------------------------------------------------
