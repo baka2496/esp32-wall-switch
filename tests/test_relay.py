@@ -192,3 +192,81 @@ def test_api_only_mode_blocks_non_api_routes(relay_mod, monkeypatch):
     finally:
         server.shutdown()
         server.server_close()
+
+
+# --- 2026-12-10: new router moved the ESP32 from .114 to .103 -----------------
+
+def test_relay_parse_neighbors(relay_mod):
+    text = "  192.168.1.103         3c-0d-0d-41-4e-74     dynamic\n  192.168.1.1  5c-f4-ab-96-a3-ae  dynamic"
+    assert relay_mod["parse_neighbors"](text)["3c:0d:0d:41:4e:74"] == "192.168.1.103"
+
+
+class _MovedSession:
+    def __init__(self, calls):
+        self.calls = calls
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def _check(self, url):
+        if "192.168.1.114" in url:
+            raise requests.ConnectTimeout("old address")
+
+    def get(self, url, **kw):
+        self.calls.append(("GET", url))
+        self._check(url)
+        return FakeResp(200, b"1" * 32)
+
+    def post(self, url, data=None, **kw):
+        self.calls.append(("POST", url))
+        self._check(url)
+        return FakeResp(303, headers={"Location": "/?moved=1"})
+
+    def request(self, method, url, **kw):
+        self.calls.append((method, url))
+        self._check(url)
+        return FakeResp(200, b"ok", {"Content-Type": "text/plain"})
+
+
+def _moved_client(relay_mod, monkeypatch, found="192.168.1.103"):
+    moves = []
+    client = relay_mod["WallSwitchClient"]("192.168.1.114", "a7" * 12, "3C-0D-0D-41-4E-74",
+                                           lambda old, new: moves.append((old, new)))
+    monkeypatch.setitem(relay_mod["WallSwitchClient"].relocate.__globals__, "find_by_mac",
+                        lambda mac, near: found)
+    calls = []
+    monkeypatch.setattr(client, "_new_session", lambda: _MovedSession(calls))
+    return client, calls, moves
+
+
+def test_move_finds_esp32_by_mac_after_address_change(relay_mod, monkeypatch):
+    client, calls, moves = _moved_client(relay_mod, monkeypatch)
+    assert client.move("on") == (200, "ok")
+    assert moves == [("192.168.1.114", "192.168.1.103")]
+    assert calls[-2:] == [("GET", "http://192.168.1.103/nonce"), ("POST", "http://192.168.1.103/move")]
+    assert not any(c[0] == "POST" and "114" in c[1] for c in calls)
+
+
+def test_move_not_resent_when_address_unchanged(relay_mod, monkeypatch):
+    client, calls, moves = _moved_client(relay_mod, monkeypatch, found="192.168.1.114")
+    client._nonce = "1" * 32
+    assert client.move("off") == (502, "esp32 unreachable")
+    assert moves == []
+    # POST tried with the two connect timeouts only; never re-sent after lookup.
+    assert len([c for c in calls if c[0] == "POST"]) == len(relay_mod["_CONNECT_TIMEOUTS"])
+
+
+def test_proxy_follows_new_address(relay_mod, monkeypatch):
+    client, calls, _ = _moved_client(relay_mod, monkeypatch)
+    status, _, body = client.proxy("GET", "/health", {}, None)
+    assert status == 200 and calls[-1] == ("GET", "http://192.168.1.103/health")
+
+
+def test_relay_without_mac_never_scans(relay_mod, monkeypatch):
+    client = relay_mod["WallSwitchClient"]("192.168.1.114", "a8" * 12)
+    monkeypatch.setitem(client.relocate.__globals__, "find_by_mac",
+                        lambda *a: pytest.fail("scanned without --mac"))
+    assert client.relocate() is False
