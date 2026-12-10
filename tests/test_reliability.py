@@ -305,3 +305,120 @@ def test_unreachable_router_blames_this_computer(plugin, monkeypatch):
     _fake_ping(monkeypatch, mod, b"Reply from 192.168.1.102: Destination host unreachable.")
     reply = mod["_switch_request"]("status", settings)
     assert "電腦" in reply and "VPN" in reply
+
+
+# --- 2026-12-10: new router moved the ESP32 from .114 to .103 -----------------
+
+ARP_WINDOWS = b"""
+Interface: 192.168.1.105 --- 0x5
+  Internet Address      Physical Address      Type
+  192.168.1.1           5c-f4-ab-96-a3-ae     dynamic
+  192.168.1.103         3c-0d-0d-41-4e-74     dynamic
+  192.168.1.255         ff-ff-ff-ff-ff-ff     static
+"""
+
+
+def test_parse_neighbors_reads_windows_and_linux_tables(plugin):
+    mod, _ = plugin
+    table = mod["_parse_neighbors"](ARP_WINDOWS.decode())
+    assert table["3c:0d:0d:41:4e:74"] == "192.168.1.103"
+    linux = "192.168.1.103 dev wlan0 lladdr 3c:0d:0d:41:4e:74 REACHABLE"
+    assert mod["_parse_neighbors"](linux)["3c:0d:0d:41:4e:74"] == "192.168.1.103"
+
+
+def test_find_by_mac_uses_arp_table_and_stays_on_lan(plugin, monkeypatch):
+    mod, _ = plugin
+    sent = []
+
+    class FakeSocket:
+        def __init__(self, *a):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def sendto(self, data, target):
+            sent.append(target[0])
+
+    monkeypatch.setattr(mod["socket"], "socket", FakeSocket)
+    monkeypatch.setattr(mod["socket"], "getaddrinfo", lambda *a: [])
+    monkeypatch.setattr(mod["subprocess"], "run",
+                        lambda *a, **k: types.SimpleNamespace(stdout=ARP_WINDOWS, returncode=0))
+    found = mod["_find_by_mac"]("3C-0D-0D-41-4E-74", mod["_private_ipv4"]("192.168.1.114"))
+    assert str(found) == "192.168.1.103"
+    assert len(sent) == 254 and "192.168.1.103" in sent
+    # A MAC seen only off this LAN is not used.
+    assert mod["_find_by_mac"]("3c:0d:0d:41:4e:74", mod["_private_ipv4"]("10.0.0.5")) is None
+
+
+def _moved_esp32(plugin, monkeypatch, tmp_path, new_reply, *, mac="3c:0d:0d:41:4e:74"):
+    mod, settings = plugin
+    g = mod["_switch_request"].__globals__
+    settings_file = tmp_path / "settings.json"
+    if mac:
+        settings = dict(settings, mac=mac)
+    settings_file.write_text(__import__("json").dumps(settings), encoding="utf-8")
+    monkeypatch.setitem(g, "_SETTINGS", settings_file)
+    lookups = []
+    monkeypatch.setitem(g, "_find_by_mac", lambda m, near: lookups.append(m) or mod["_private_ipv4"]("192.168.1.103"))
+    monkeypatch.setitem(g, "_router_reachable", lambda address: True)
+    urls = []
+
+    class Session(requests.Session):
+        def get(self, url, **kw):
+            urls.append(("GET", url))
+            if "192.168.1.114" in url:
+                raise requests.ConnectionError("old address")
+            return new_reply
+
+        def prepare_request(self, request):
+            prepared = super().prepare_request(request)
+            prepared.headers["Authorization"] = "Digest test"
+            return prepared
+
+        def send(self, request, **kw):
+            urls.append(("POST", request.url))
+            return FakeResponse(303, headers={"Location": "/?moved=1"})
+
+    monkeypatch.setattr(requests, "Session", Session)
+    return mod, settings, settings_file, urls, lookups
+
+
+def test_status_finds_esp32_after_router_changes_its_address(plugin, monkeypatch, tmp_path):
+    mod, settings, settings_file, urls, lookups = _moved_esp32(
+        plugin, monkeypatch, tmp_path, FakeResponse(200, PAGE))
+    reply = mod["_switch_request"]("status", settings)
+    assert reply.startswith("ESP32 控制頁可以連線") and "自動更新為 192.168.1.103" in reply
+    assert lookups == ["3c:0d:0d:41:4e:74"]
+    assert urls[-1] == ("GET", "http://192.168.1.103/")
+    saved = __import__("json").loads(settings_file.read_text(encoding="utf-8"))
+    assert saved["address"] == "192.168.1.103" and saved["mac"] == "3c:0d:0d:41:4e:74"
+
+
+def test_motion_goes_to_the_new_address(plugin, monkeypatch, tmp_path):
+    mod, settings, _, urls, _ = _moved_esp32(plugin, monkeypatch, tmp_path, NONCE)
+    reply = mod["_switch_request"]("on", settings)
+    assert "已完成開燈" in reply
+    assert [u for u in urls if u[0] == "POST"] == [("POST", "http://192.168.1.103/move")]
+
+
+def test_other_device_at_found_address_is_not_saved(plugin, monkeypatch, tmp_path):
+    mod, settings, settings_file, urls, _ = _moved_esp32(
+        plugin, monkeypatch, tmp_path, FakeResponse(401))
+    assert "連不到 ESP32" in mod["_switch_request"]("status", settings)
+    assert "192.168.1.114" in settings_file.read_text(encoding="utf-8")
+
+
+def test_no_lookup_without_mac_setting(plugin, monkeypatch, tmp_path):
+    mod, settings, _, _, lookups = _moved_esp32(
+        plugin, monkeypatch, tmp_path, FakeResponse(200, PAGE), mac=None)
+    assert "連不到 ESP32" in mod["_switch_request"]("status", settings)
+    assert lookups == []
+
+
+def test_example_settings_document_mac():
+    example = ROOT / "hermes" / "wall-switch-telegram" / "settings.example.json"
+    assert "mac" in __import__("json").loads(example.read_text(encoding="utf-8"))

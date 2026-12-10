@@ -2,6 +2,7 @@ import ipaddress
 import json
 from pathlib import Path
 import re
+import socket
 import subprocess
 import sys
 from threading import Lock
@@ -72,6 +73,10 @@ _GET_RETRY_DELAY = 1.0
 _CONNECT_TIMEOUT = 10
 _READ_TIMEOUT = 10
 _PLAIN_NONCE = re.compile(rb"[0-9a-f]{32}")
+_MAC = re.compile(r"\b([0-9a-fA-F]{2}(?:[-:][0-9a-fA-F]{2}){5})\b")
+_IPV4 = re.compile(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b")
+# 2026-12-10: a new router moved the ESP32 from .114 to .103 by DHCP. Find it by MAC.
+_ARP_SETTLE_S = 1.5
 _CONTROL_LOCK = Lock()
 _DENIED = "請用已授權的 Telegram 帳號，在和機器人的私人聊天操作。"
 
@@ -105,17 +110,87 @@ def _allowed_sender(source, settings):
     return str(source.user_id) in {user_id.strip() for user_id in allowed_ids}
 
 
-def _switch_request(action, settings):
-    address = ipaddress.IPv4Address(settings["address"])
+def _private_ipv4(value):
+    address = ipaddress.IPv4Address(value)
     if not any(address in network for network in _PRIVATE_NETWORKS):
         raise ValueError("Expected a private IPv4 address")
+    return address
+
+
+def _normalize_mac(mac):
+    return mac.strip().lower().replace("-", ":")
+
+
+def _parse_neighbors(text):
+    """MAC -> IPv4 from `arp -a` (Windows/macOS) or `ip neigh` output."""
+    found = {}
+    for line in text.splitlines():
+        ip = _IPV4.search(line)
+        mac = _MAC.search(line)
+        if ip and mac:
+            found[_normalize_mac(mac.group(1))] = ip.group(1)
+    return found
+
+
+def _find_by_mac(mac, near):
+    """The ESP32's current address on this computer's /24 networks, found by MAC."""
+    networks = [ipaddress.IPv4Network(f"{near}/24", strict=False)]
+    try:
+        local = {info[4][0] for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)}
+    except OSError:
+        local = set()
+    for value in sorted(local):
+        ip = ipaddress.IPv4Address(value)
+        net = ipaddress.IPv4Network(f"{ip}/24", strict=False)
+        if any(ip in private for private in _PRIVATE_NETWORKS) and net not in networks:
+            networks.append(net)
+    networks = networks[:4]
+    # Any packet to a LAN address makes the OS resolve it with ARP; that fills the table.
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        for net in networks:
+            for host in net.hosts():
+                try:
+                    sock.sendto(b"", (str(host), 9))
+                except OSError:
+                    pass
+    time.sleep(_ARP_SETTLE_S)
+    try:
+        result = subprocess.run(["arp", "-a"], capture_output=True, timeout=10,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.SubprocessError):
+        return None
+    found = _parse_neighbors(result.stdout.decode("ascii", errors="ignore")).get(_normalize_mac(mac))
+    if found and any(ipaddress.IPv4Address(found) in net for net in networks):
+        return _private_ipv4(found)
+    return None
+
+
+def _save_address(address):
+    settings = json.loads(_SETTINGS.read_text(encoding="utf-8-sig"))
+    settings["address"] = str(address)
+    _SETTINGS.write_text(json.dumps(settings, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def _get_with_retry(session, url, timeout):
+    """The response, or None if the ESP32 could not be reached."""
+    for attempt in range(_GET_ATTEMPTS):
+        try:
+            return session.get(url, timeout=timeout, allow_redirects=False)
+        except requests.RequestException as error:
+            if attempt == _GET_ATTEMPTS - 1 or not isinstance(error, _GET_RETRYABLE):
+                return None
+            time.sleep(_GET_RETRY_DELAY)
+    return None
+
+
+def _switch_request(action, settings):
+    address = _private_ipv4(settings["address"])
     credential_file = Path(settings["credential_file"])
     if not credential_file.is_absolute():
         raise ValueError("Expected an absolute credential path")
     password = _PASSWORD.search(credential_file.read_text(encoding="utf-8-sig"))
     if not password:
         raise ValueError("Missing device credential")
-    url = f"http://{address}"
     timeout = (_CONNECT_TIMEOUT, _READ_TIMEOUT)
     # On/off only needs the 32-character nonce. /nonce is tiny, so it still gets through
     # when the full control page times out on a weak Wi-Fi link (2026-11-29).
@@ -126,14 +201,21 @@ def _switch_request(action, settings):
         session.auth = HTTPDigestAuth("light", password.group(1))
         # Only the read-only GET is retried. ESP32 Wi-Fi can drop for a few seconds
         # while it rejoins the router, so keep trying for about 30 seconds.
-        for attempt in range(_GET_ATTEMPTS):
-            try:
-                page = session.get(f"{url}{path}", timeout=timeout, allow_redirects=False)
-                break
-            except requests.RequestException as error:
-                if attempt == _GET_ATTEMPTS - 1 or not isinstance(error, _GET_RETRYABLE):
-                    return _unreachable_reply(address)
-                time.sleep(_GET_RETRY_DELAY)
+        moved_note = ""
+        page = _get_with_retry(session, f"http://{address}{path}", timeout)
+        if page is None and settings.get("mac"):
+            found = _find_by_mac(settings["mac"], address)
+            if found and found != address:
+                page = _get_with_retry(session, f"http://{found}{path}", timeout)
+                if page is not None and page.status_code == 200:
+                    _save_address(found)
+                    moved_note = f"（ESP32 位址已從 {address} 自動更新為 {found}。）"
+                    address = found
+                else:
+                    page = None
+        if page is None:
+            return _unreachable_reply(address)
+        url = f"http://{address}"
         if page.status_code == 401:
             return "ESP32 拒絕登入。請確認電燈控制頁的設定密碼。"
         if action == "status":
@@ -142,7 +224,7 @@ def _switch_request(action, settings):
                 marker in page.content for marker in controls
             ):
                 return f"ESP32 未提供電燈控制頁（HTTP {page.status_code}）。"
-            return "ESP32 控制頁可以連線。" + _health_text(page.content) + "裝置沒有燈況感測器。"
+            return "ESP32 控制頁可以連線。" + _health_text(page.content) + "裝置沒有燈況感測器。" + moved_note
         nonce = _PLAIN_NONCE.fullmatch(page.content.strip())
         if page.status_code != 200 or not nonce:
             return f"ESP32 未提供操作憑證（HTTP {page.status_code}）。"
@@ -161,7 +243,7 @@ def _switch_request(action, settings):
         if result.status_code != 303 or result.headers.get("Location") != "/?moved=1":
             return f"ESP32 未確認完成指令（HTTP {result.status_code}）。"
     label = {"on": "開燈", "off": "關燈"}[action]
-    return f"ESP32 已完成{label}的舵機指令。裝置沒有燈況感測器。"
+    return f"ESP32 已完成{label}的舵機指令。裝置沒有燈況感測器。" + moved_note
 
 
 def _router_reachable(address):

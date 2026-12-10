@@ -19,6 +19,8 @@ import os
 from pathlib import Path
 import re
 from datetime import datetime
+import socket
+import subprocess
 import time
 import threading
 from urllib.parse import parse_qs, urlsplit
@@ -38,6 +40,64 @@ _PRIVATE_NETWORKS = tuple(
 _CONNECT_TIMEOUTS = (4.0, 6.0)
 _READ_TIMEOUT = 10
 _MAX_LOG_LINES = 500
+_MAC = re.compile(r"\b([0-9a-fA-F]{2}(?:[-:][0-9a-fA-F]{2}){5})\b")
+_IPV4 = re.compile(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b")
+# 2026-12-10: a new router gave the ESP32 a new DHCP address (.114 -> .103) and every
+# control path kept calling the old one. Find it again by its MAC address.
+_ARP_SETTLE_S = 1.5
+
+
+def normalize_mac(mac: str) -> str:
+    return mac.strip().lower().replace("-", ":")
+
+
+def parse_neighbors(text: str) -> dict[str, str]:
+    """MAC -> IPv4 from `arp -a` (Windows/macOS) or `ip neigh` output."""
+    found: dict[str, str] = {}
+    for line in text.splitlines():
+        ip = _IPV4.search(line)
+        mac = _MAC.search(line)
+        if ip and mac:
+            found[normalize_mac(mac.group(1))] = ip.group(1)
+    return found
+
+
+def _scan_networks(near_ip: str) -> list[ipaddress.IPv4Network]:
+    networks = [ipaddress.IPv4Network(f"{near_ip}/24", strict=False)]
+    try:
+        local = {info[4][0] for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)}
+    except OSError:
+        local = set()
+    for address in sorted(local):
+        ip = ipaddress.IPv4Address(address)
+        if any(ip in net for net in _PRIVATE_NETWORKS):
+            net = ipaddress.IPv4Network(f"{ip}/24", strict=False)
+            if net not in networks:
+                networks.append(net)
+    return networks[:4]
+
+
+def find_by_mac(mac: str, near_ip: str) -> str | None:
+    """Find the device's current private IPv4 by MAC on this computer's /24 networks."""
+    networks = _scan_networks(near_ip)
+    # Any packet to a LAN address makes the OS resolve it with ARP; that fills the table.
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        for net in networks:
+            for host in net.hosts():
+                try:
+                    sock.sendto(b"", (str(host), 9))
+                except OSError:
+                    pass
+    time.sleep(_ARP_SETTLE_S)
+    try:
+        result = subprocess.run(["arp", "-a"], capture_output=True, timeout=10,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.SubprocessError):
+        return None
+    ip = parse_neighbors(result.stdout.decode("ascii", errors="ignore")).get(normalize_mac(mac))
+    if ip and any(ipaddress.IPv4Address(ip) in net for net in networks):
+        return ip
+    return None
 
 
 def load_setup_key(credential_file: Path) -> str:
@@ -56,9 +116,17 @@ def validate_private_ipv4(address: str) -> str:
 
 
 class WallSwitchClient:
-    def __init__(self, target_ip: str, setup_key: str) -> None:
+    def __init__(
+        self,
+        target_ip: str,
+        setup_key: str,
+        mac: str | None = None,
+        on_relocate=None,
+    ) -> None:
         self.target_ip = validate_private_ipv4(target_ip)
         self.base_url = f"http://{self.target_ip}"
+        self.mac = normalize_mac(mac) if mac else None
+        self._on_relocate = on_relocate
         self.setup_key = setup_key
         self._basic = HTTPBasicAuth("light", setup_key)
         self._digest = HTTPDigestAuth("light", setup_key)
@@ -67,6 +135,21 @@ class WallSwitchClient:
 
     def verify_key(self, candidate: str | None) -> bool:
         return bool(candidate) and hmac.compare_digest(candidate, self.setup_key)
+
+    def relocate(self) -> bool:
+        """Look the ESP32 up by MAC. True only if it now answers at a different address."""
+        if not self.mac:
+            return False
+        found = find_by_mac(self.mac, self.target_ip)
+        if not found or found == self.target_ip:
+            return False
+        old = self.target_ip
+        self.target_ip = validate_private_ipv4(found)
+        self.base_url = f"http://{self.target_ip}"
+        self._nonce = None
+        if self._on_relocate:
+            self._on_relocate(old, self.target_ip)
+        return True
 
     def _new_session(self) -> requests.Session:
         session = requests.Session()
@@ -97,12 +180,17 @@ class WallSwitchClient:
 
     def prewarm_nonce(self) -> None:
         with self._lock, self._new_session() as session:
-            try:
-                nonce = self._fetch_nonce(session)
-                if nonce:
-                    self._nonce = nonce
-            except requests.RequestException:
-                pass
+            for _ in range(2):
+                try:
+                    nonce = self._fetch_nonce(session)
+                    if nonce:
+                        self._nonce = nonce
+                    return
+                except requests.ConnectionError:
+                    if not self.relocate():
+                        return
+                except requests.RequestException:
+                    return
 
     def _post_move(
         self, session: requests.Session, side: str, nonce: str
@@ -127,7 +215,21 @@ class WallSwitchClient:
     def move(self, side: str) -> tuple[int, str]:
         if side not in _VALID_SIDES:
             return 400, "invalid side"
-        with self._lock, self._new_session() as session:
+        with self._lock:
+            try:
+                return self._move_once(side)
+            except requests.ConnectionError:
+                # Retrying is safe only at a different address: the old one never
+                # reached the ESP32, so the servo cannot have moved.
+                if not self.relocate():
+                    return 502, "esp32 unreachable"
+            try:
+                return self._move_once(side)
+            except requests.RequestException:
+                return 502, "esp32 unreachable"
+
+    def _move_once(self, side: str) -> tuple[int, str]:
+        with self._new_session() as session:
             try:
                 nonce = self._nonce
                 if not nonce:
@@ -145,6 +247,8 @@ class WallSwitchClient:
                         return 502, "failed to refresh nonce"
                     self._nonce = fresh
                     resp = self._post_move(session, side, fresh)
+            except requests.ConnectionError:
+                raise
             except requests.RequestException:
                 return 502, "esp32 unreachable"
 
@@ -163,18 +267,25 @@ class WallSwitchClient:
         for key in ("Authorization", "Content-Type", "Accept"):
             if key in headers:
                 fwd_headers[key] = headers[key]
-        with self._new_session() as session:
-            try:
-                resp = session.request(
-                    method,
-                    f"{self.base_url}{path}",
-                    headers=fwd_headers,
-                    data=body,
-                    timeout=(_CONNECT_TIMEOUTS[-1], _READ_TIMEOUT),
-                    allow_redirects=False,
-                )
-            except requests.RequestException:
-                return 502, {"Content-Type": "text/plain"}, b"esp32 unreachable"
+        resp = None
+        for attempt in range(2):
+            with self._new_session() as session:
+                try:
+                    resp = session.request(
+                        method,
+                        f"{self.base_url}{path}",
+                        headers=fwd_headers,
+                        data=body,
+                        timeout=(_CONNECT_TIMEOUTS[-1], _READ_TIMEOUT),
+                        allow_redirects=False,
+                    )
+                    break
+                except requests.ConnectionError:
+                    with self._lock:
+                        if attempt or not self.relocate():
+                            return 502, {"Content-Type": "text/plain"}, b"esp32 unreachable"
+                except requests.RequestException:
+                    return 502, {"Content-Type": "text/plain"}, b"esp32 unreachable"
         out_headers: dict[str, str] = {}
         for key in ("Content-Type", "Location", "WWW-Authenticate", "Cache-Control"):
             if key in resp.headers:
@@ -287,6 +398,11 @@ def main() -> None:
     parser.add_argument("--public-port", type=int, default=8766)
     parser.add_argument("--target", default="192.168.1.114")
     parser.add_argument(
+        "--mac",
+        default=os.environ.get("WALL_SWITCH_MAC", ""),
+        help="ESP32 Wi-Fi MAC; lets the relay find it again if the router changes its IP",
+    )
+    parser.add_argument(
         "--credential-file",
         default=os.environ.get("WALL_SWITCH_CREDENTIAL_FILE", ""),
     )
@@ -299,8 +415,13 @@ def main() -> None:
         raise SystemExit("Missing --credential-file or WALL_SWITCH_CREDENTIAL_FILE")
 
     setup_key = load_setup_key(Path(args.credential_file))
-    client = WallSwitchClient(args.target, setup_key)
     log_file = Path(args.log_file) if args.log_file else None
+
+    def note_relocation(old: str, new: str) -> None:
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        _append_log(log_file, f"{ts} ESP32 address changed {old} -> {new} (found by MAC)")
+
+    client = WallSwitchClient(args.target, setup_key, args.mac or None, note_relocation)
     threading.Thread(target=client.prewarm_nonce, daemon=True).start()
     server = ThreadingHTTPServer((args.host, args.port), make_handler(client, log_file))
     public_server = None
