@@ -278,6 +278,57 @@ def test_status_reports_health(plugin, monkeypatch):
     assert "已連續運作 5 分鐘" in reply and "斷線自動重開" in reply
 
 
+def test_firmware_records_why_wifi_failed():
+    """2026-12-12: the switch was offline for hours and nothing said why."""
+    source = FIRMWARE.read_text(encoding="utf-8")
+    setup = _function_body(source, "void setup()")
+    assert "WiFi.onEvent(onWifiDisconnected, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);" in setup
+    assert setup.index("loadWifiLog();") < setup.index("joinWifi();")
+    for name in ("outageFails", "outageRestarts", "outageCode"):
+        assert f"RTC_NOINIT_ATTR uint32_t {name};" in source  # kept across self-restarts
+    handler = _function_body(source, "void onWifiDisconnected(arduino_event_id_t, arduino_event_info_t info)")
+    assert handler.index("WIFI_REASON_ASSOC_LEAVE") < handler.index("outageFails = outageFails + 1;")
+    watch = _function_body(source, "void watchConnection()")
+    assert watch.index("outageRestarts = outageRestarts + 1;") < watch.index('restartWith("wifi-offline")')
+    assert "closeOutage();" in _function_body(source, "void announceStation()")
+    load = _function_body(source, "void loadWifiLog()")
+    assert "wifiLogMagic != WifiLogMagic" in load and "outageFails = 0;" in load
+    health = _function_body(source, "void handleHealth()")
+    for field in ("wifi_fail=", "wifi_code=", "wifi_fails=", "offline_restarts="):
+        assert field in health
+
+
+def test_firmware_outage_markup_matches_plugin(plugin):
+    mod, _ = plugin
+    source = FIRMWARE.read_text(encoding="utf-8")
+    template = re.search(r'"(<p class=\'outage\'[^"]+)"', source).group(1)
+    sample = template.replace("%s", "no-ap").replace("%lu", "14", 1).replace("%lu", "5")
+    assert mod["_outage_text"](sample.encode()) == (
+        "上次斷線的原因：找不到路由器（訊號太弱，或路由器的 2.4 GHz 沒開）；連回來之前失敗 14 次、自動重開 5 次。"
+    )
+    names = re.findall(r'return "([a-z-]+)";', _function_body(source, "const char *wifiFailName(uint32_t code)"))
+    assert {"no-ap", "auth", "handshake"} <= set(names)
+    for name in names:
+        assert name in ("none", "other") or name in mod["_WIFI_FAILS"]
+
+
+def test_status_reports_last_outage_cause(plugin, monkeypatch):
+    mod, settings = plugin
+    page = PAGE + (b"<p class='health' data-uptime='300' data-reset='restart' data-rejoins='0'></p>"
+                   b"<p class='outage' data-wifi-fail='handshake' data-wifi-fails='9' data-offline-restarts='3'></p>")
+    _fake_session(monkeypatch, [FakeResponse(200, page)], [])
+    reply = mod["_switch_request"]("status", settings)
+    assert "上次斷線的原因：和路由器交換密碼逾時" in reply and "失敗 9 次、自動重開 3 次" in reply
+
+
+def test_status_has_no_outage_line_without_outage(plugin, monkeypatch):
+    mod, settings = plugin
+    page = PAGE + (b"<p class='health' data-uptime='300' data-reset='power' data-rejoins='0'></p>"
+                   b"<p class='outage' data-wifi-fail='none' data-wifi-fails='0' data-offline-restarts='0'></p>")
+    _fake_session(monkeypatch, [FakeResponse(200, page)], [])
+    assert "上次斷線" not in mod["_switch_request"]("status", settings)
+
+
 def _fake_ping(monkeypatch, mod, stdout):
     calls = []
 

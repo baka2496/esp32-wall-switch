@@ -53,6 +53,15 @@ _SETTINGS = Path(__file__).with_name("settings.json")
 _NONCE = re.compile(rb"name='nonce' value='([0-9a-f]{32})'")
 _PASSWORD = re.compile(r"^設定密碼　([0-9a-f]{24})$", re.MULTILINE)
 _HEALTH = re.compile(rb"data-uptime='(\d+)' data-reset='([a-z]+)' data-rejoins='(\d+)'")
+_OUTAGE = re.compile(rb"data-wifi-fail='([a-z-]+)' data-wifi-fails='(\d+)' data-offline-restarts='(\d+)'")
+_WIFI_FAILS = {
+    "no-ap": "找不到路由器（訊號太弱，或路由器的 2.4 GHz 沒開）",
+    "auth": "路由器不接受密碼或驗證",
+    "handshake": "和路由器交換密碼逾時（常見於訊號差或電源不穩）",
+    "beacon": "突然收不到路由器訊號",
+    "assoc": "路由器拒絕連線",
+    "kicked": "被路由器踢掉",
+}
 _RESET_REASONS = {
     "power": "通電啟動",
     "brownout": "電壓不足",
@@ -277,7 +286,17 @@ def _health_text(content):
     minutes = int(match.group(1)) // 60
     uptime = f"{minutes // 60} 小時 {minutes % 60} 分" if minutes >= 60 else f"{minutes} 分鐘"
     reason = _RESET_REASONS.get(match.group(2).decode("ascii"), "其他")
-    return f"已連續運作 {uptime}，上次啟動原因：{reason}，Wi‑Fi 重連 {int(match.group(3))} 次。"
+    text = f"已連續運作 {uptime}，上次啟動原因：{reason}，Wi‑Fi 重連 {int(match.group(3))} 次。"
+    return text + _outage_text(content)
+
+
+def _outage_text(content):
+    match = _OUTAGE.search(content)
+    if not match or (int(match.group(2)) == 0 and int(match.group(3)) == 0):
+        return ""
+    cause = _WIFI_FAILS.get(match.group(1).decode("ascii"), "其他")
+    return (f"上次斷線的原因：{cause}；連回來之前失敗 {int(match.group(2))} 次、"
+            f"自動重開 {int(match.group(3))} 次。")
 
 
 def _is_telegram_private_sender(source):
