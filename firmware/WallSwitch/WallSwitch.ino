@@ -69,6 +69,17 @@ constexpr uint32_t RestartNoteMagic = 0x57534831;
 RTC_NOINIT_ATTR uint32_t restartNoteMagic;
 RTC_NOINIT_ATTR char restartNote[16];
 char lastRestartNote[16] = "none";
+// Why Wi-Fi failed, kept across the self-restarts of one outage (2026-12-12:
+// the switch stayed offline for hours and nothing said why).
+constexpr uint32_t WifiLogMagic = 0x57534C32;
+RTC_NOINIT_ATTR uint32_t wifiLogMagic;
+RTC_NOINIT_ATTR uint32_t outageFails;
+RTC_NOINIT_ATTR uint32_t outageRestarts;
+RTC_NOINIT_ATTR uint32_t outageCode;
+// Snapshot of the last outage, taken when Wi-Fi comes back.
+uint32_t lastOutageFails;
+uint32_t lastOutageRestarts;
+uint32_t lastOutageCode;
 esp_ping_handle_t pingSession;
 volatile uint32_t pingReplies;
 volatile uint32_t pingTimeouts;
@@ -160,6 +171,63 @@ void startSetup(const char *message) {
   }
 }
 
+const char *wifiFailName(uint32_t code) {
+  switch (code) {
+    case 0: return "none";
+    case WIFI_REASON_NO_AP_FOUND:
+    case WIFI_REASON_NO_AP_FOUND_W_COMPATIBLE_SECURITY:
+    case WIFI_REASON_NO_AP_FOUND_IN_AUTHMODE_THRESHOLD:
+    case WIFI_REASON_NO_AP_FOUND_IN_RSSI_THRESHOLD: return "no-ap";
+    case WIFI_REASON_AUTH_FAIL:
+    case WIFI_REASON_AUTH_EXPIRE:
+    case WIFI_REASON_MIC_FAILURE: return "auth";
+    case WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT:
+    case WIFI_REASON_HANDSHAKE_TIMEOUT: return "handshake";
+    case WIFI_REASON_BEACON_TIMEOUT: return "beacon";
+    case WIFI_REASON_ASSOC_FAIL:
+    case WIFI_REASON_CONNECTION_FAIL:
+    case WIFI_REASON_ASSOC_TOOMANY: return "assoc";
+    case WIFI_REASON_AUTH_LEAVE:
+    case WIFI_REASON_ASSOC_EXPIRE:
+    case WIFI_REASON_NOT_AUTHED:
+    case WIFI_REASON_NOT_ASSOCED:
+    case WIFI_REASON_DISASSOC_PWRCAP_BAD:
+    case WIFI_REASON_UNSPECIFIED: return "kicked";
+    default: return "other";
+  }
+}
+
+void onWifiDisconnected(arduino_event_id_t, arduino_event_info_t info) {
+  const uint32_t code = info.wifi_sta_disconnected.reason;
+  if (code == WIFI_REASON_ASSOC_LEAVE) {
+    return;  // our own WiFi.disconnect() before a rejoin
+  }
+  outageFails = outageFails + 1;
+  outageCode = code;
+  Serial.printf("WIFI_FAIL=%s CODE=%lu\n", wifiFailName(code), static_cast<unsigned long>(code));
+}
+
+void loadWifiLog() {
+  if (wifiLogMagic != WifiLogMagic) {  // power loss: RTC memory is garbage
+    outageFails = 0;
+    outageRestarts = 0;
+    outageCode = 0;
+    wifiLogMagic = WifiLogMagic;
+  }
+}
+
+void closeOutage() {
+  if (!outageFails && !outageRestarts) {
+    return;
+  }
+  lastOutageFails = outageFails;
+  lastOutageRestarts = outageRestarts;
+  lastOutageCode = outageCode;
+  outageFails = 0;
+  outageRestarts = 0;
+  outageCode = 0;
+}
+
 void joinWifi() {
   WiFi.begin(credentials.ssid, credentials.password);
   networkState = NetworkState::Joining;
@@ -171,6 +239,7 @@ bool stationReady() {
 }
 
 void announceStation() {
+  closeOutage();
   mdnsActive = MDNS.begin(hostname);
   if (mdnsActive) {
     MDNS.addService("http", "tcp", 80);
@@ -251,6 +320,7 @@ void watchConnection() {
   } else if (!offlineSince) {
     offlineSince = millis() | 1;
   } else if (millis() - offlineSince >= OfflineRestartMs) {
+    outageRestarts = outageRestarts + 1;
     restartWith("wifi-offline");
   }
 }
@@ -528,7 +598,12 @@ void showControls(const char *message) {
   char health[112];
   snprintf(health, sizeof(health), "<p class='health' data-uptime='%lu' data-reset='%s' data-rejoins='%lu'></p>",
            static_cast<unsigned long>(millis() / 1000), resetReasonName(), static_cast<unsigned long>(rejoinCount));
-  content = health + content;
+  char outage[128];
+  snprintf(outage, sizeof(outage),
+           "<p class='outage' data-wifi-fail='%s' data-wifi-fails='%lu' data-offline-restarts='%lu'></p>",
+           wifiFailName(lastOutageCode), static_cast<unsigned long>(lastOutageFails),
+           static_cast<unsigned long>(lastOutageRestarts));
+  content = String(health) + outage + content;
   content += nonceField(controlNonce);
   content += F("<button name='side' value='on'>開燈</button>"
                "<button name='side' value='off'>關燈</button>"
@@ -551,12 +626,15 @@ void handleHealth() {
   if (!allowControl()) {
     return;
   }
-  char text[200];
+  char text[320];
   snprintf(text, sizeof(text),
-           "uptime=%lu\nreset=%s\nlast_restart=%s\nrejoins=%lu\nrssi=%d\nping_loss=%d\nheap_block=%lu\n",
+           "uptime=%lu\nreset=%s\nlast_restart=%s\nrejoins=%lu\nrssi=%d\nping_loss=%d\nheap_block=%lu\n"
+           "wifi_fail=%s\nwifi_code=%lu\nwifi_fails=%lu\noffline_restarts=%lu\n",
            static_cast<unsigned long>(millis() / 1000), resetReasonName(), lastRestartNote,
            static_cast<unsigned long>(rejoinCount), static_cast<int>(WiFi.RSSI()), lastLossPercent,
-           static_cast<unsigned long>(ESP.getMaxAllocHeap()));
+           static_cast<unsigned long>(ESP.getMaxAllocHeap()), wifiFailName(lastOutageCode),
+           static_cast<unsigned long>(lastOutageCode), static_cast<unsigned long>(lastOutageFails),
+           static_cast<unsigned long>(lastOutageRestarts));
   server.sendHeader("Cache-Control", "no-store");
   server.send(200, "text/plain", text);
 }
@@ -701,12 +779,14 @@ void setup() {
   esp_task_wdt_reconfigure(&watchdog);
   esp_task_wdt_add(nullptr);
   loadRestartNote();
+  loadWifiLog();
   Serial.printf("RESET_REASON=%s LAST_RESTART=%s\n", resetReasonName(), lastRestartNote);
   WiFi.persistent(false);
   WiFi.mode(WIFI_STA);
   // Keep the radio awake so Hermes requests are answered right away.
   WiFi.setSleep(false);
   WiFi.setAutoReconnect(false);
+  WiFi.onEvent(onWifiDisconnected, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
   const uint64_t mac = ESP.getEfuseMac();
   const auto idHigh = static_cast<unsigned int>(mac >> 32) & 0xffff;
   const auto idLow = static_cast<unsigned long>(mac);
