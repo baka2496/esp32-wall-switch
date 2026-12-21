@@ -1,8 +1,38 @@
-# ESP32 電燈開關
+# ESP32 電燈開關（免改牆內線路・舵機智慧開關）
 
-ESP32-C3 透過家用 Wi‑Fi 接收指令，再用 MG90S 舵機從外側按牆壁開關。你可以開 ESP32 的網頁，也可以在 Telegram 私聊對 Hermes 機器人說「開燈」、「關燈」或「狀態」。Hermes 跑在能連到 ESP32 的電腦上。
+![ESP32-C3](https://img.shields.io/badge/Hardware-ESP32--C3_%2B_MG90S-E7352C?logo=espressif&logoColor=white)
+![Arduino](https://img.shields.io/badge/Firmware-Arduino_C%2B%2B-00979D?logo=arduino&logoColor=white)
+![Hermes](https://img.shields.io/badge/Hermes-Telegram_Plugin-26A5E4?logo=telegram&logoColor=white)
+![CI](https://img.shields.io/badge/CI-pytest_%2B_Arduino_CLI-10B981)
 
-- [ESP32 韌體](firmware/WallSwitch/WallSwitch.ino)
+> **不用拆開電箱、完全不碰高壓電！用一塊 ESP32-C3 加上便宜的 MG90S 舵機黏在傳統牆壁開關外側，透過手機捷徑、區網網頁或在 Telegram 說「開燈／關燈」就能物理按壓開關。**
+
+![ESP32-C3 免改線智慧電燈開關系統架構](docs/overview.png)
+
+## 一眼看懂設計亮點
+
+| 亮點 | 實際解決什麼問題 |
+| --- | --- |
+| **100% 低壓免改線** | 接線都在 USB 5V 低壓側，舵機從牆面外側按壓開關並自動回中，安全又適合租屋族。 |
+| **三種控制方式** | ① 開區網網頁點按鈕；② iPhone 捷徑單次呼叫 `POST /api/move` 秒切；③ 在 Telegram 私聊對 Hermes 說「開燈」「關燈」「狀態」。 |
+| **防呆不連按＋自動自癒** | 關閉 Wi-Fi 省電避免漏接；斷線 2 分鐘或卡住 30 秒看門狗自動重啟；開關指令只送一次避免連按兩次。 |
+| **好查問題的連線診斷** | 路由器換 IP 時可用 MAC 自動尋回；電腦開 VPN 擋住區網時主動提示；跨重開機記住上次 Wi-Fi 斷線原因與重連次數。 |
+
+```mermaid
+flowchart LR
+    WEB["區網網頁
+LAN_URL"] -->|"HTTP 控制"| ESP["ESP32-C3
+(USB 5V 供電)"]
+    IOS["iPhone 捷徑
+POST /api/move"] -->|"X-Switch-Key"| ESP
+    TG["Telegram 私聊
+「開燈 / 關燈 / 狀態」"] --> HERMES["電腦端 Hermes 外掛
+(含 MAC 尋址與 VPN 診斷)"] --> ESP
+    ESP -->|"GPIO4 PWM"| SERVO["MG90S 舵機
+從外側按壓牆壁開關"]
+```
+
+- [ESP32 韌體原始碼](firmware/WallSwitch/WallSwitch.ino)
 - [Hermes Telegram 外掛](hermes/wall-switch-telegram/)
 
 ## 接線
