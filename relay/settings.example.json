@@ -1,0 +1,5 @@
+{
+  "target": "192.168.1.50",
+  "mac": "aa:bb:cc:dd:ee:ff",
+  "credential_file": "C:\\path\\to\\device-credential.txt"
+}
