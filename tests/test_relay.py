@@ -270,3 +270,43 @@ def test_relay_without_mac_never_scans(relay_mod, monkeypatch):
     monkeypatch.setitem(client.relocate.__globals__, "find_by_mac",
                         lambda *a: pytest.fail("scanned without --mac"))
     assert client.relocate() is False
+
+
+def test_settings_file_replaces_command_line(relay_mod, tmp_path):
+    """2026-12-20: a 347-character Run command did not start after a reboot (limit 260)."""
+    settings = tmp_path / "settings.json"
+    settings.write_text(
+        '{"target": "192.168.50.95", "mac": "aa:bb:cc:dd:ee:ff", "credential_file": "C:/x/cred.txt"}',
+        encoding="utf-8-sig",
+    )
+    args = relay_mod["parse_args"]([], settings)
+    assert (args.target, args.mac, args.credential_file) == ("192.168.50.95", "aa:bb:cc:dd:ee:ff", "C:/x/cred.txt")
+    assert (args.host, args.port, args.public_port) == ("127.0.0.1", 8765, 8766)
+    assert relay_mod["parse_args"](["--target", "192.168.1.9"], settings).target == "192.168.1.9"
+
+
+def test_settings_file_rejects_unknown_keys(relay_mod, tmp_path):
+    settings = tmp_path / "settings.json"
+    settings.write_text('{"tarqet": "192.168.50.95"}', encoding="utf-8")
+    with pytest.raises(ValueError):
+        relay_mod["load_settings"](settings)
+    assert relay_mod["load_settings"](tmp_path / "missing.json") == {}
+
+
+def test_example_settings_are_valid(relay_mod):
+    example = ROOT / "relay" / "settings.example.json"
+    assert {"target", "mac", "credential_file"} <= set(relay_mod["load_settings"](example))
+
+
+def test_failed_start_is_logged(relay_mod, monkeypatch):
+    lines = []
+    main_globals = relay_mod["main"].__globals__
+
+    def boom():
+        raise SystemExit("Missing --credential-file")
+
+    monkeypatch.setitem(main_globals, "parse_args", boom)
+    monkeypatch.setitem(main_globals, "_append_log", lambda path, line: lines.append(line))
+    with pytest.raises(SystemExit):
+        relay_mod["main"]()
+    assert len(lines) == 1 and "relay stopped: SystemExit: Missing --credential-file" in lines[0]

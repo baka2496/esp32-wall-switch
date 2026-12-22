@@ -15,6 +15,7 @@ import argparse
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
+import json
 import os
 from pathlib import Path
 import re
@@ -391,7 +392,24 @@ def make_handler(
     return RelayHandler
 
 
-def main() -> None:
+_SETTINGS_KEYS = {"host", "port", "public_port", "target", "mac", "credential_file", "log_file"}
+
+
+def load_settings(path: Path) -> dict:
+    """Options from relay/settings.json, so the autostart command stays short.
+
+    Windows documents a 260-character limit for Run-key commands; the old
+    347-character one left the relay off after the 2026-12-20 reboot.
+    """
+    if not path.is_file():
+        return {}
+    settings = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(settings, dict) or set(settings) - _SETTINGS_KEYS:
+        raise ValueError(f"{path} may only contain: {', '.join(sorted(_SETTINGS_KEYS))}")
+    return settings
+
+
+def parse_args(argv: list[str] | None = None, settings_file: Path | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Fast local relay for ESP32 wall switch")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
@@ -410,10 +428,26 @@ def main() -> None:
         "--log-file",
         default=str(Path(__file__).with_name("relay.log")),
     )
-    args = parser.parse_args()
+    parser.set_defaults(**load_settings(settings_file or Path(__file__).with_name("settings.json")))
+    args = parser.parse_args(argv)
     if not args.credential_file:
         raise SystemExit("Missing --credential-file or WALL_SWITCH_CREDENTIAL_FILE")
 
+    return args
+
+
+def main() -> None:
+    try:
+        _run(parse_args())
+    except (Exception, SystemExit) as error:
+        # pythonw has no console: without this line a failed start leaves no trace.
+        if not (isinstance(error, SystemExit) and error.code in (0, None)):
+            ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            _append_log(Path(__file__).with_name("relay.log"), f"{ts} relay stopped: {type(error).__name__}: {error}")
+        raise
+
+
+def _run(args: argparse.Namespace) -> None:
     setup_key = load_setup_key(Path(args.credential_file))
     log_file = Path(args.log_file) if args.log_file else None
 
@@ -431,6 +465,7 @@ def main() -> None:
             make_handler(client, log_file, api_only=True),
         )
         threading.Thread(target=public_server.serve_forever, daemon=True).start()
+    _append_log(log_file, f"{datetime.now():%Y-%m-%d %H:%M:%S} relay started, target {args.target}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
