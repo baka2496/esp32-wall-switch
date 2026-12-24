@@ -14,8 +14,11 @@ RELAY_PATH = ROOT / "relay" / "wall_switch_relay.py"
 
 
 @pytest.fixture
-def relay_mod():
-    return runpy.run_path(str(RELAY_PATH))
+def relay_mod(monkeypatch):
+    mod = runpy.run_path(str(RELAY_PATH))
+    # Tests must not depend on which network the machine running them is on.
+    monkeypatch.setitem(mod["unreachable_text"].__globals__, "_local_addresses", lambda: {"192.168.1.105"})
+    return mod
 
 
 class FakeResp:
@@ -310,3 +313,28 @@ def test_failed_start_is_logged(relay_mod, monkeypatch):
     with pytest.raises(SystemExit):
         relay_mod["main"]()
     assert len(lines) == 1 and "relay stopped: SystemExit: Missing --credential-file" in lines[0]
+
+
+@pytest.mark.parametrize("local, wrong_wifi", [
+    ({"192.168.2.104", "100.89.0.1"}, True),   # fell back to another router's Wi-Fi
+    ({"192.168.1.104", "10.2.0.2"}, False),    # right Wi-Fi with a VPN on top
+    (set(), False),                            # cannot tell
+])
+def test_unreachable_names_the_wrong_wifi(relay_mod, monkeypatch, local, wrong_wifi):
+    """2026-12-24: the computer sat on the old router's Wi-Fi and the light looked broken."""
+    monkeypatch.setitem(relay_mod["unreachable_text"].__globals__, "_local_addresses", lambda: local)
+    client = relay_mod["WallSwitchClient"]("192.168.1.114", "b2" * 12)
+
+    class Offline(_MovedSession):
+        def get(self, url, **kw):
+            raise requests.ConnectTimeout("timeout")
+
+        def request(self, method, url, **kw):
+            raise requests.ConnectTimeout("timeout")
+
+    monkeypatch.setattr(client, "_new_session", lambda: Offline([]))
+    status, text = client.move("on")
+    assert status == 502 and ("別的 Wi-Fi" in text) is wrong_wifi
+    status, headers, body = client.proxy("GET", "/health", {}, None)
+    assert status == 502 and ("別的 Wi-Fi" in body.decode("utf-8")) is wrong_wifi
+    assert "utf-8" in headers["Content-Type"]

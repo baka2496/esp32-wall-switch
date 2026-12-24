@@ -63,13 +63,25 @@ def parse_neighbors(text: str) -> dict[str, str]:
     return found
 
 
+def _local_addresses() -> set[str]:
+    try:
+        return {info[4][0] for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)}
+    except OSError:
+        return set()
+
+
+def unreachable_text(target: str) -> str:
+    """2026-12-24: this computer fell back to the old router's Wi-Fi, not the ESP32's."""
+    home = ipaddress.IPv4Network(f"{target}/24", strict=False)
+    local = _local_addresses()
+    if local and not any(ipaddress.IPv4Address(address) in home for address in local):
+        return "電腦連到別的 Wi-Fi，找不到電燈；請把電腦切回電燈用的 Wi-Fi"
+    return "esp32 unreachable"
+
+
 def _scan_networks(near_ip: str) -> list[ipaddress.IPv4Network]:
     networks = [ipaddress.IPv4Network(f"{near_ip}/24", strict=False)]
-    try:
-        local = {info[4][0] for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)}
-    except OSError:
-        local = set()
-    for address in sorted(local):
+    for address in sorted(_local_addresses()):
         ip = ipaddress.IPv4Address(address)
         if any(ip in net for net in _PRIVATE_NETWORKS):
             net = ipaddress.IPv4Network(f"{ip}/24", strict=False)
@@ -223,11 +235,11 @@ class WallSwitchClient:
                 # Retrying is safe only at a different address: the old one never
                 # reached the ESP32, so the servo cannot have moved.
                 if not self.relocate():
-                    return 502, "esp32 unreachable"
+                    return 502, unreachable_text(self.target_ip)
             try:
                 return self._move_once(side)
             except requests.RequestException:
-                return 502, "esp32 unreachable"
+                return 502, unreachable_text(self.target_ip)
 
     def _move_once(self, side: str) -> tuple[int, str]:
         with self._new_session() as session:
@@ -251,11 +263,14 @@ class WallSwitchClient:
             except requests.ConnectionError:
                 raise
             except requests.RequestException:
-                return 502, "esp32 unreachable"
+                return 502, unreachable_text(self.target_ip)
 
             if resp.status_code in (200, 303):
                 return 200, "ok"
             return 502, f"esp32 error ({resp.status_code})"
+
+    def _unreachable_response(self) -> tuple[int, dict[str, str], bytes]:
+        return 502, {"Content-Type": "text/plain; charset=utf-8"}, unreachable_text(self.target_ip).encode("utf-8")
 
     def proxy(
         self,
@@ -284,9 +299,9 @@ class WallSwitchClient:
                 except requests.ConnectionError:
                     with self._lock:
                         if attempt or not self.relocate():
-                            return 502, {"Content-Type": "text/plain"}, b"esp32 unreachable"
+                            return self._unreachable_response()
                 except requests.RequestException:
-                    return 502, {"Content-Type": "text/plain"}, b"esp32 unreachable"
+                    return self._unreachable_response()
         out_headers: dict[str, str] = {}
         for key in ("Content-Type", "Location", "WWW-Authenticate", "Cache-Control"):
             if key in resp.headers:
