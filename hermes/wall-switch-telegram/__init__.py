@@ -141,14 +141,17 @@ def _parse_neighbors(text):
     return found
 
 
+def _local_addresses():
+    try:
+        return {info[4][0] for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)}
+    except OSError:
+        return set()
+
+
 def _find_by_mac(mac, near):
     """The ESP32's current address on this computer's /24 networks, found by MAC."""
     networks = [ipaddress.IPv4Network(f"{near}/24", strict=False)]
-    try:
-        local = {info[4][0] for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)}
-    except OSError:
-        local = set()
-    for value in sorted(local):
+    for value in sorted(_local_addresses()):
         ip = ipaddress.IPv4Address(value)
         net = ipaddress.IPv4Network(f"{ip}/24", strict=False)
         if any(ip in private for private in _PRIVATE_NETWORKS) and net not in networks:
@@ -273,6 +276,12 @@ def _unreachable_reply(address):
     # 2026-11-13: Proton VPN blocked the whole home network on this computer,
     # which looked exactly like the ESP32 being offline.
     if not _router_reachable(address):
+        # 2026-12-24: the computer had fallen back to the old router's Wi-Fi.
+        home = ipaddress.IPv4Network(f"{address}/24", strict=False)
+        local = _local_addresses()
+        if local and not any(ipaddress.IPv4Address(value) in home for value in local):
+            return ("連不到 ESP32，因為這台電腦連到別的 Wi-Fi 了，不是電燈用的那個。"
+                    "請把電腦切回電燈用的 Wi-Fi 再試；ESP32 本身不一定有問題。")
         return ("連不到 ESP32，而且這台電腦連家裡路由器也連不到，問題在電腦這邊，不是 ESP32。"
                 "最常見是 VPN（例如 Proton VPN）擋住區域網路，請先把 VPN 斷線再試。")
     return ("目前連不到 ESP32 控制頁（重試約 30 秒仍失敗），但電腦連得到路由器。"

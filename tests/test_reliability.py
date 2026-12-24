@@ -355,8 +355,20 @@ def test_unreachable_router_blames_this_computer(plugin, monkeypatch):
     _fake_session(monkeypatch, [requests.ConnectionError("offline")] * 10, [])
     # Windows prints "unreachable" replies without TTL; that must count as no route.
     _fake_ping(monkeypatch, mod, b"Reply from 192.168.1.102: Destination host unreachable.")
+    monkeypatch.setitem(mod["_unreachable_reply"].__globals__, "_local_addresses",
+                        lambda: {"192.168.1.102", "10.2.0.2"})
     reply = mod["_switch_request"]("status", settings)
     assert "電腦" in reply and "VPN" in reply
+
+
+def test_wrong_wifi_is_named_instead_of_vpn(plugin, monkeypatch):
+    """2026-12-24: the computer fell back to the old router's Wi-Fi; VPN was the wrong advice."""
+    mod, settings = plugin
+    _fake_session(monkeypatch, [requests.ConnectionError("offline")] * 10, [])
+    _fake_ping(monkeypatch, mod, b"Request timed out.")
+    monkeypatch.setitem(mod["_unreachable_reply"].__globals__, "_local_addresses", lambda: {"192.168.2.104"})
+    reply = mod["_switch_request"]("status", settings)
+    assert "別的 Wi-Fi" in reply and "VPN" not in reply
 
 
 # --- 2026-12-10: new router moved the ESP32 from .114 to .103 -----------------
